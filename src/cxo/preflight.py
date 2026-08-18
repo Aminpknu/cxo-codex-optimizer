@@ -35,6 +35,10 @@ STOP_WORDS = frozenset(
     }
 )
 
+# A stage must cover at least 10% of the meaningful terms in the new task. This keeps
+# accidental single-term overlap out of the context pack while leaving --top-k as a maximum.
+MIN_STAGE_RELEVANCE = 0.10
+
 
 @dataclass(frozen=True)
 class RankedStage:
@@ -80,6 +84,8 @@ def rank_stages(prompt: str, records: list[StageBaseline], top_k: int) -> list[R
         matches = tuple(sorted(prompt_terms & evidence_terms))
         if matches:
             score = len(matches) / len(prompt_terms) if prompt_terms else 0.0
+            if score < MIN_STAGE_RELEVANCE:
+                continue
             ranked.append(RankedStage(record, score, matches))
     return sorted(ranked, key=lambda item: (-item.score, item.record.stage_id))[:top_k]
 

@@ -88,6 +88,12 @@ Open questions
     ]
 
 
+def test_parse_report_sections_treats_none_open_questions_as_empty() -> None:
+    parsed = parse_report_sections("## Open questions\n\n`None.`\n")
+
+    assert parsed.open_questions == []
+
+
 def test_begin_and_load_capture(tmp_path: Path) -> None:
     start = init_repo(tmp_path)
     stages = tmp_path / ".cxo" / "stages"

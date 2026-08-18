@@ -144,7 +144,7 @@ def parse_report_sections(text: str) -> ParsedReport:
         if not stripped:
             continue
         item = _clean_item(raw_line)
-        if current == "failed_approaches" and item is not None:
+        if current in {"failed_approaches", "open_questions"} and item is not None:
             unquoted = item.strip().strip("`").strip().casefold()
             if unquoted in {"none", "none."}:
                 continue

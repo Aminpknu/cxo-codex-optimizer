@@ -180,9 +180,9 @@ def preflight(
     except GitError as exc:
         raise typer.BadParameter(f"Unable to inspect Git state: {exc}") from exc
 
-    records = get_stage_baselines(paths.db_path)
+    records = get_stage_baselines(paths.db_path, root.name)
     selected_stages = rank_stages(prompt, records, top_k)
-    selected_procedures = rank_procedures(prompt, get_procedures(paths.db_path))
+    selected_procedures = rank_procedures(prompt, get_procedures(paths.db_path, root.name))
     rendered = render_preflight(prompt, git_state, selected_stages, selected_procedures)
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     destination = paths.preflights_dir / f"{safe_stage_name(prompt_file.stem)}-{timestamp}.md"

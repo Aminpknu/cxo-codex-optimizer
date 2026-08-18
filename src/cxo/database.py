@@ -220,7 +220,9 @@ def counts(db_path: Path) -> dict[str, int]:
         }
 
 
-def get_stage_baseline(db_path: Path, external_stage_id: str | None = None) -> StageBaseline | None:
+def get_stage_baseline(
+    db_path: Path, external_stage_id: str | None = None, project: str | None = None
+) -> StageBaseline | None:
     """Load one stored stage, defaulting to the most recently inserted stage."""
     if not db_path.exists():
         return None
@@ -235,7 +237,7 @@ def get_stage_baseline(db_path: Path, external_stage_id: str | None = None) -> S
                 LIMIT 1
                 """
             ).fetchone()
-        else:
+        elif project is None:
             stage = conn.execute(
                 """
                 SELECT s.*, p.name AS project_name
@@ -246,6 +248,18 @@ def get_stage_baseline(db_path: Path, external_stage_id: str | None = None) -> S
                 LIMIT 1
                 """,
                 (external_stage_id,),
+            ).fetchone()
+        else:
+            stage = conn.execute(
+                """
+                SELECT s.*, p.name AS project_name
+                FROM stages s
+                JOIN projects p ON p.project_id = s.project_id
+                WHERE s.external_stage_id = ? AND p.name = ?
+                ORDER BY s.stage_id DESC
+                LIMIT 1
+                """,
+                (external_stage_id, project),
             ).fetchone()
         if stage is None:
             return None
@@ -312,25 +326,45 @@ def get_stage_baseline(db_path: Path, external_stage_id: str | None = None) -> S
         )
 
 
-def get_stage_baselines(db_path: Path) -> list[StageBaseline]:
-    """Load all stored stages in insertion order for deterministic local retrieval."""
+def get_stage_baselines(db_path: Path, project: str) -> list[StageBaseline]:
+    """Load one project's stages in insertion order for deterministic local retrieval."""
     if not db_path.exists():
         return []
     with connect(db_path) as conn:
         stage_ids = [
             str(row["external_stage_id"])
-            for row in conn.execute("SELECT external_stage_id FROM stages ORDER BY stage_id")
+            for row in conn.execute(
+                """
+                SELECT s.external_stage_id
+                FROM stages s
+                JOIN projects p ON p.project_id = s.project_id
+                WHERE p.name = ?
+                ORDER BY s.stage_id
+                """,
+                (project,),
+            )
         ]
-    return [record for stage_id in stage_ids if (record := get_stage_baseline(db_path, stage_id))]
+    return [
+        record
+        for stage_id in stage_ids
+        if (record := get_stage_baseline(db_path, stage_id, project))
+    ]
 
 
-def get_procedures(db_path: Path) -> list[tuple[str, object]]:
-    """Load locally recorded procedures without interpreting or creating them."""
+def get_procedures(db_path: Path, project: str) -> list[tuple[str, object]]:
+    """Load one project's procedures without interpreting or creating them."""
     if not db_path.exists():
         return []
     with connect(db_path) as conn:
         rows = conn.execute(
-            "SELECT name, body_json FROM procedures ORDER BY procedure_id"
+            """
+            SELECT pr.name, pr.body_json
+            FROM procedures pr
+            JOIN projects p ON p.project_id = pr.project_id
+            WHERE p.name = ?
+            ORDER BY pr.procedure_id
+            """,
+            (project,),
         ).fetchall()
     procedures: list[tuple[str, object]] = []
     for row in rows:

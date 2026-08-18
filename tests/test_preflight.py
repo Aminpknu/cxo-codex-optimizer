@@ -7,9 +7,9 @@ from typer.testing import CliRunner
 
 from cxo.cli import app
 from cxo.config import ProjectPaths
-from cxo.database import import_baseline, initialize_database
+from cxo.database import get_stage_baselines, import_baseline, initialize_database
 from cxo.models import StageBaseline
-from cxo.preflight import rank_stages
+from cxo.preflight import MIN_STAGE_RELEVANCE, rank_stages
 
 runner = CliRunner()
 
@@ -34,8 +34,10 @@ def setup_cxo(path: Path) -> ProjectPaths:
     return paths
 
 
-def record(stage_id: str, objective: str, **kwargs: object) -> StageBaseline:
-    return StageBaseline(project="demo", stage_id=stage_id, objective=objective, **kwargs)
+def record(
+    stage_id: str, objective: str, project: str = "demo", **kwargs: object
+) -> StageBaseline:
+    return StageBaseline(project=project, stage_id=stage_id, objective=objective, **kwargs)
 
 
 def test_relevance_is_deterministic_and_prefers_related_stage() -> None:
@@ -50,6 +52,31 @@ def test_relevance_is_deterministic_and_prefers_related_stage() -> None:
     assert ranked_once == ranked_twice
 
 
+def test_relevance_filters_weak_matches_and_applies_top_k_after_filtering() -> None:
+    prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda strong"
+    strong_first = record("A", prompt)
+    strong_second = record("B", "alpha beta gamma delta epsilon")
+    weak = record("WEAK", "alpha")
+
+    ranked = rank_stages(prompt, [weak, strong_second, strong_first], top_k=1)
+
+    assert MIN_STAGE_RELEVANCE == 0.10
+    assert [item.record.stage_id for item in ranked] == ["A"]
+    assert all(item.record.stage_id != "WEAK" for item in ranked)
+
+
+def test_stage_retrieval_is_scoped_to_current_project(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    prompt = "deterministic preflight project retrieval"
+    import_baseline(paths.db_path, record("CURRENT", prompt, project=tmp_path.name))
+    import_baseline(paths.db_path, record("FOREIGN", prompt, project="semifab-carbon-dispatch"))
+
+    records = get_stage_baselines(paths.db_path, tmp_path.name)
+
+    assert [record.stage_id for record in records] == ["CURRENT"]
+    assert rank_stages(prompt, records, top_k=3)[0].record.stage_id == "CURRENT"
+
+
 def test_preflight_writes_compact_context_and_respects_top_k(tmp_path: Path) -> None:
     paths = setup_cxo(tmp_path)
     import_baseline(
@@ -57,6 +84,7 @@ def test_preflight_writes_compact_context_and_respects_top_k(tmp_path: Path) -> 
         record(
             "P2",
             "Implement deterministic lexical preflight",
+            project=tmp_path.name,
             status="PASS",
             end_commit="verified-p2",
             decisions=["Use transparent lexical overlap."],
@@ -66,9 +94,21 @@ def test_preflight_writes_compact_context_and_respects_top_k(tmp_path: Path) -> 
     )
     import_baseline(
         paths.db_path,
-        record("P1", "Implement lexical ranking for prompts", status="PASS"),
+        record("P1", "Implement lexical ranking for prompts", project=tmp_path.name, status="PASS"),
     )
-    import_baseline(paths.db_path, record("OLD", "Design a dashboard", status="PASS"))
+    import_baseline(
+        paths.db_path,
+        record("OLD", "Design a dashboard", project=tmp_path.name, status="PASS"),
+    )
+    import_baseline(
+        paths.db_path,
+        record(
+            "FOREIGN",
+            "Implement deterministic lexical preflight ranking.",
+            project="semifab-carbon-dispatch",
+            status="PASS",
+        ),
+    )
     prompt = tmp_path / "next_prompt.md"
     original = "Implement deterministic lexical preflight ranking."
     prompt.write_text(original, encoding="utf-8")
@@ -86,6 +126,7 @@ def test_preflight_writes_compact_context_and_respects_top_k(tmp_path: Path) -> 
     assert "Do not use embeddings." in output
     assert "Procedure authoring remains future work." in output
     assert "OLD" not in output
+    assert "FOREIGN" not in output
     assert "No relevant established procedures recorded." in output
     assert "### P2 (PASS)" in output
     assert "### P1 (PASS)" not in output
