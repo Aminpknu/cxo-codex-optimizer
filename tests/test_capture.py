@@ -29,18 +29,18 @@ def test_parse_report_sections_is_conservative() -> None:
 Unstructured claim should not be captured.
 
 ## Decisions
-- Keep deterministic parsing.
-- Do not infer missing telemetry.
+* Keep deterministic parsing.
+* Do not infer missing telemetry.
 
 ## Verification
 - Tests: 7 passed
 - Ruff passed
 
 ## Failed approaches
-- Regex over arbitrary prose was rejected.
+* Regex over arbitrary prose was rejected.
 
 ## Open questions
-- Automatic Codex telemetry remains future work.
+* Automatic Codex telemetry remains future work.
 """
     parsed = parse_report_sections(text)
     assert parsed.decisions == [
@@ -50,6 +50,42 @@ Unstructured claim should not be captured.
     assert parsed.verification_items == ["Tests: 7 passed", "Ruff passed"]
     assert parsed.failed_approaches == ["Regex over arbitrary prose was rejected."]
     assert parsed.open_questions == ["Automatic Codex telemetry remains future work."]
+
+
+def test_parse_report_sections_accepts_cxo_final_report_style() -> None:
+    text = """CXO-P3 Final Report
+
+Verification
+
+\\- `pytest --basetemp C:\\tmp\\cxo-p3-pytest`: `17 passed in 10.54s`
+\\- Focused Ruff: `All checks passed!`
+
+Decisions
+
+\\- Used transparent normalized prompt-term coverage with stop-word removal.
+\\- Created timestamped non-overwriting artifacts plus `latest.md`.
+
+Failed approaches
+
+`None.`
+
+Open questions
+
+\\- Repository-wide Ruff configuration flags established Typer callback defaults.
+"""
+    parsed = parse_report_sections(text)
+    assert parsed.verification_items == [
+        "`pytest --basetemp C:\\tmp\\cxo-p3-pytest`: `17 passed in 10.54s`",
+        "Focused Ruff: `All checks passed!`",
+    ]
+    assert parsed.decisions == [
+        "Used transparent normalized prompt-term coverage with stop-word removal.",
+        "Created timestamped non-overwriting artifacts plus `latest.md`.",
+    ]
+    assert parsed.failed_approaches == []
+    assert parsed.open_questions == [
+        "Repository-wide Ruff configuration flags established Typer callback defaults."
+    ]
 
 
 def test_begin_and_load_capture(tmp_path: Path) -> None:

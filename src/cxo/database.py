@@ -167,7 +167,8 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
             "INSERT INTO runs(stage_id, model, reasoning, retries) VALUES (?, ?, ?, ?)",
             (stage_pk, record.execution.model, record.execution.reasoning, record.execution.retries),
         )
-        run_id = int(cursor.lastrowid)
+        assert cursor.lastrowid is not None
+        run_id = cursor.lastrowid
         conn.execute(
             """
             INSERT INTO usage(run_id, input_tokens, cached_input_tokens, output_tokens, credits)
@@ -309,3 +310,30 @@ def get_stage_baseline(db_path: Path, external_stage_id: str | None = None) -> S
             open_questions=texts("open_questions"),
             source_note=stage["source_note"],
         )
+
+
+def get_stage_baselines(db_path: Path) -> list[StageBaseline]:
+    """Load all stored stages in insertion order for deterministic local retrieval."""
+    if not db_path.exists():
+        return []
+    with connect(db_path) as conn:
+        stage_ids = [
+            str(row["external_stage_id"])
+            for row in conn.execute("SELECT external_stage_id FROM stages ORDER BY stage_id")
+        ]
+    return [record for stage_id in stage_ids if (record := get_stage_baseline(db_path, stage_id))]
+
+
+def get_procedures(db_path: Path) -> list[tuple[str, object]]:
+    """Load locally recorded procedures without interpreting or creating them."""
+    if not db_path.exists():
+        return []
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT name, body_json FROM procedures ORDER BY procedure_id"
+        ).fetchall()
+    procedures: list[tuple[str, object]] = []
+    for row in rows:
+        body = json.loads(str(row["body_json"]))
+        procedures.append((str(row["name"]), body))
+    return procedures

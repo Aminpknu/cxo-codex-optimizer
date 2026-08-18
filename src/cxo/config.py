@@ -34,6 +34,10 @@ class ProjectPaths:
         return self.cxo_dir / "handoffs"
 
     @property
+    def preflights_dir(self) -> Path:
+        return self.cxo_dir / "preflights"
+
+    @property
     def procedures_dir(self) -> Path:
         return self.cxo_dir / "procedures"
 

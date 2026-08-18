@@ -54,6 +54,13 @@ _SECTION_ALIASES: dict[str, str] = {
     "tests": "verification_items",
 }
 
+_PLAIN_SECTION_HEADINGS: dict[str, str] = {
+    "verification": "verification_items",
+    "decisions": "decisions",
+    "failed approaches": "failed_approaches",
+    "open questions": "open_questions",
+}
+
 
 def safe_stage_name(stage_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", stage_id.strip()).strip("-.")
@@ -101,7 +108,7 @@ def _normalize_heading(text: str) -> str:
 
 def _clean_item(line: str) -> str | None:
     stripped = line.strip()
-    stripped = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", stripped).strip()
+    stripped = re.sub(r"^(?:\\?[-*+]\s+|\d+[.)]\s+)", "", stripped).strip()
     if not stripped or stripped.startswith("```"):
         return None
     return stripped
@@ -126,11 +133,21 @@ def parse_report_sections(text: str) -> ParsedReport:
         if heading_match:
             current = _SECTION_ALIASES.get(_normalize_heading(heading_match.group(1)))
             continue
+        # Some Markdown copy/paste paths normalize headings to their plain text. Accept only
+        # exact recognized section names, never arbitrary prose, to retain conservative parsing.
+        plain_section = _PLAIN_SECTION_HEADINGS.get(_normalize_heading(stripped))
+        if plain_section is not None:
+            current = plain_section
+            continue
         if current is None:
             continue
         if not stripped:
             continue
         item = _clean_item(raw_line)
+        if current == "failed_approaches" and item is not None:
+            unquoted = item.strip().strip("`").strip().casefold()
+            if unquoted in {"none", "none."}:
+                continue
         if item is not None and item not in buckets[current]:
             buckets[current].append(item)
     return ParsedReport(**buckets)

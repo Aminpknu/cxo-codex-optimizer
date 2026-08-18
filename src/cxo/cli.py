@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
@@ -11,10 +12,18 @@ from rich.table import Table
 from cxo import __version__
 from cxo.capture import begin_capture, finish_capture, safe_stage_name
 from cxo.config import ProjectPaths, default_config_text
-from cxo.database import counts, get_stage_baseline, import_baseline, initialize_database
+from cxo.database import (
+    counts,
+    get_procedures,
+    get_stage_baseline,
+    get_stage_baselines,
+    import_baseline,
+    initialize_database,
+)
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
 from cxo.models import StageBaseline, StageStatus
+from cxo.preflight import rank_procedures, rank_stages, render_preflight, write_preflight
 
 app = typer.Typer(help="CXO — Codex eXecution Optimizer")
 baseline_app = typer.Typer(help="Phase-0 baseline commands")
@@ -49,6 +58,7 @@ def init(
     for directory in (
         paths.stages_dir,
         paths.handoffs_dir,
+        paths.preflights_dir,
         paths.procedures_dir,
         paths.prompts_dir,
         paths.reports_dir,
@@ -105,7 +115,9 @@ def status(
         table.add_row("Branch", str(git_payload.get("branch") or "(detached/unborn)"))
         table.add_row("Commit", str(git_payload.get("commit") or "(none)"))
         table.add_row("Working tree", "dirty" if git_payload.get("dirty") else "clean")
-        table.add_row("Changed files", str(len(git_payload.get("changed_files", []))))
+        changed_files = git_payload.get("changed_files")
+        changed_files_count = len(changed_files) if isinstance(changed_files, list) else 0
+        table.add_row("Changed files", str(changed_files_count))
     else:
         table.add_row("Git", f"unavailable: {git_payload['error']}")
     table.add_row("Baseline stages", str(db_counts["stages"]))
@@ -142,6 +154,51 @@ def handoff(
     console.print(f"Handoff: {destination}")
     console.print(f"Latest:  {latest}")
     console.print("Paste the contents of latest.md into ChatGPT for next-stage assessment.")
+
+
+@app.command()
+def preflight(
+    prompt_file: Path = typer.Argument(..., help="UTF-8 file containing the next Codex task"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    top_k: int = typer.Option(3, "--top-k", min=1, max=10, help="Maximum relevant stages"),
+) -> None:
+    """Build a local deterministic context pack for the next Codex task."""
+    if not prompt_file.exists():
+        raise typer.BadParameter(f"Prompt file not found: {prompt_file}")
+    if not prompt_file.is_file():
+        raise typer.BadParameter(f"Prompt path is not a regular file: {prompt_file}")
+    prompt = prompt_file.read_text(encoding="utf-8")
+    if not prompt.strip():
+        raise typer.BadParameter(f"Prompt file is empty: {prompt_file}")
+
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    if not paths.db_path.exists():
+        raise typer.BadParameter("CXO is not initialized. Run `cxo init` first.")
+    try:
+        git_state = collect_git_state(root)
+    except GitError as exc:
+        raise typer.BadParameter(f"Unable to inspect Git state: {exc}") from exc
+
+    records = get_stage_baselines(paths.db_path)
+    selected_stages = rank_stages(prompt, records, top_k)
+    selected_procedures = rank_procedures(prompt, get_procedures(paths.db_path))
+    rendered = render_preflight(prompt, git_state, selected_stages, selected_procedures)
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    destination = paths.preflights_dir / f"{safe_stage_name(prompt_file.stem)}-{timestamp}.md"
+    suffix = 1
+    while destination.exists():
+        destination = paths.preflights_dir / (
+            f"{safe_stage_name(prompt_file.stem)}-{timestamp}-{suffix}.md"
+        )
+        suffix += 1
+    latest = paths.preflights_dir / "latest.md"
+    write_preflight(rendered, destination, latest)
+
+    console.print("[green]Created CXO preflight[/green]")
+    console.print(f"Historical stages: {len(records)} considered, {len(selected_stages)} retrieved")
+    console.print(f"Preflight: {destination}")
+    console.print(f"Latest:    {latest}")
 
 
 @capture_app.command("begin")
