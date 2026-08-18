@@ -1,0 +1,92 @@
+# CXO — Codex eXecution Optimizer
+
+CXO is a local-first preflight and handoff layer for staged Codex development workflows.
+
+Its goal is simple:
+
+> Reduce Codex credits consumed per successfully completed development stage by reusing verified project history instead of paying the agent to rediscover the same information.
+
+CXO is **not** another generic coding agent, memory product, or usage dashboard. It is designed to sit between planning and execution:
+
+```text
+ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
+```
+
+## Current status
+
+**Phase 1 foundation.** The repository currently provides:
+
+- local `.cxo/` project initialization
+- SQLite schema for projects, stages, runs, usage, decisions, failures, files, and procedures
+- Git-state collection
+- Phase-0 baseline JSON validation/import
+- `cxo status`
+- privacy-first defaults
+
+The next product milestone is `cxo handoff`.
+
+## Quick start
+
+```bash
+python -m venv .venv
+# Windows: .venv\\Scripts\\activate
+# macOS/Linux: source .venv/bin/activate
+pip install -e ".[dev]"
+
+cxo init
+cxo status
+cxo baseline import examples/baseline_stage.example.json
+cxo status
+```
+
+## Why baseline first?
+
+CXO will not claim a token or credit saving based on shorter prompts alone. The primary benchmark is:
+
+```text
+Codex credits consumed / successful completed stage
+```
+
+A shorter context that causes retries may be worse than a larger context that succeeds once.
+
+See [docs/PHASE0_BASELINE.md](docs/PHASE0_BASELINE.md).
+
+## Privacy
+
+Real Codex history and local optimizer state live under `.cxo/`, which is ignored by Git. Do not commit:
+
+- Codex transcripts
+- `auth.json`
+- API keys or `.env` files
+- private prompts
+- the real CXO SQLite database
+
+Public examples must be synthetic or deliberately sanitized.
+
+Third-party cloud providers are **disabled by default** in the generated config.
+
+## Architecture direction
+
+CXO follows an escalation hierarchy:
+
+1. deterministic Git/Python/SQLite logic
+2. optional local or cheap model for extraction/classification
+3. Codex Luna/Terra/Sol only where the coding task requires it
+
+Alternative-model integrations are intentionally not part of Phase 1. Provider selection will be benchmark-driven, not vendor-specific.
+
+## Roadmap
+
+See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Development
+
+```bash
+pytest
+ruff check .
+mypy src/cxo
+```
+
+## License
+
+TBD before the first public release. No third-party source code is vendored in this Phase-1 foundation.

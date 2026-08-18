@@ -1,0 +1,32 @@
+{
+  "project": "example-project",
+  "stage_id": "M1",
+  "objective": "Implement a deterministic parser",
+  "status": "PASS",
+  "start_commit": "abc123",
+  "end_commit": "def456",
+  "changed_files_count": 2,
+  "changed_files": [
+    "src/parser.py",
+    "tests/test_parser.py"
+  ],
+  "verification": {
+    "tests": "12 passed",
+    "quality_gates": ["ruff passed", "mypy passed"]
+  },
+  "execution": {
+    "model": null,
+    "reasoning": null,
+    "retries": null
+  },
+  "usage": {
+    "input_tokens": null,
+    "cached_input_tokens": null,
+    "output_tokens": null,
+    "credits": null
+  },
+  "decisions": ["Parser output is deterministic"],
+  "failed_approaches": [],
+  "open_questions": [],
+  "source_note": "Synthetic public example"
+}
