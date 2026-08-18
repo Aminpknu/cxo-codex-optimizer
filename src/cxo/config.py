@@ -42,6 +42,10 @@ class ProjectPaths:
         return self.cxo_dir / "prompts"
 
     @property
+    def reports_dir(self) -> Path:
+        return self.cxo_dir / "reports"
+
+    @property
     def baseline_dir(self) -> Path:
         return self.cxo_dir / "baseline"
 

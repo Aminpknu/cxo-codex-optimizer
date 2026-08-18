@@ -9,14 +9,18 @@ from rich.console import Console
 from rich.table import Table
 
 from cxo import __version__
+from cxo.capture import begin_capture, finish_capture, safe_stage_name
 from cxo.config import ProjectPaths, default_config_text
-from cxo.database import counts, import_baseline, initialize_database
-from cxo.git_state import GitError, collect_git_state, find_repo_root
-from cxo.models import StageBaseline
+from cxo.database import counts, get_stage_baseline, import_baseline, initialize_database
+from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
+from cxo.handoff import write_handoff
+from cxo.models import StageBaseline, StageStatus
 
 app = typer.Typer(help="CXO — Codex eXecution Optimizer")
 baseline_app = typer.Typer(help="Phase-0 baseline commands")
+capture_app = typer.Typer(help="Capture fresh staged Codex work")
 app.add_typer(baseline_app, name="baseline")
+app.add_typer(capture_app, name="capture")
 console = Console()
 
 
@@ -47,6 +51,7 @@ def init(
         paths.handoffs_dir,
         paths.procedures_dir,
         paths.prompts_dir,
+        paths.reports_dir,
         paths.baseline_dir,
     ):
         directory.mkdir(parents=True, exist_ok=True)
@@ -55,8 +60,14 @@ def init(
         paths.config_path.write_text(default_config_text(root.name), encoding="utf-8")
 
     initialize_database(paths.db_path)
+    try:
+        ensure_local_exclude(root)
+    except GitError:
+        pass
     console.print(f"[green]Initialized CXO[/green] at {paths.cxo_dir}")
-    console.print("Privacy mode: [bold]private[/bold]; third-party cloud providers: [bold]off[/bold]")
+    console.print(
+        "Privacy mode: [bold]private[/bold]; third-party cloud providers: [bold]off[/bold]"
+    )
 
 
 @app.command()
@@ -101,6 +112,139 @@ def status(
     table.add_row("Runs", str(db_counts["runs"]))
     table.add_row("Procedures", str(db_counts["procedures"]))
     console.print(table)
+
+
+@app.command()
+def handoff(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    stage: str | None = typer.Option(None, "--stage", help="Stored stage ID; defaults to latest"),
+    output: Path | None = typer.Option(None, "--output", help="Output Markdown path"),
+) -> None:
+    """Create a compact, verified Markdown handoff from stored stage evidence."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    if not paths.db_path.exists():
+        raise typer.BadParameter("CXO is not initialized. Run `cxo init` first.")
+
+    record = get_stage_baseline(paths.db_path, stage)
+    if record is None:
+        target = stage or "latest"
+        raise typer.BadParameter(f"No stored baseline stage found for: {target}")
+
+    destination = output or (paths.handoffs_dir / f"{safe_stage_name(record.stage_id)}.md")
+    destination = destination if destination.is_absolute() else root / destination
+    write_handoff(record, destination)
+    latest = paths.handoffs_dir / "latest.md"
+    if destination.resolve() != latest.resolve():
+        write_handoff(record, latest)
+
+    console.print(f"[green]Created CXO handoff[/green] for {record.stage_id}")
+    console.print(f"Handoff: {destination}")
+    console.print(f"Latest:  {latest}")
+    console.print("Paste the contents of latest.md into ChatGPT for next-stage assessment.")
+
+
+@capture_app.command("begin")
+def capture_begin(
+    stage: str = typer.Argument(..., help="Stage ID, for example M5"),
+    objective: str = typer.Option(..., "--objective", help="What this stage must accomplish"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+) -> None:
+    """Record the Git checkpoint immediately before starting a fresh Codex stage."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    if not paths.db_path.exists():
+        raise typer.BadParameter("CXO is not initialized. Run `cxo init` first.")
+    try:
+        session = begin_capture(root, paths.stages_dir, stage, objective)
+    except GitError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"[green]Started CXO capture[/green] for {stage}")
+    console.print(f"Start commit: {session.start_commit or 'unknown'}")
+    suggested_report = paths.reports_dir / f"{safe_stage_name(stage)}.md"
+    console.print(f"Suggested report file: {suggested_report}")
+    console.print(
+        "Run the Codex stage, paste its final report into that local file, "
+        "then use `cxo capture finish`."
+    )
+
+
+@capture_app.command("finish")
+def capture_finish(
+    stage: str = typer.Argument(..., help="Stage ID previously passed to `cxo capture begin`"),
+    report: Path | None = typer.Option(
+        None, "--report", dir_okay=False, help="Codex report file; defaults to .cxo/reports/<stage>.md"
+    ),
+    status: StageStatus = typer.Option(
+        "UNKNOWN", "--status", help="PASS, FAIL, PARTIAL, or UNKNOWN"
+    ),
+    tests: str | None = typer.Option(
+        None, "--tests", help="Verified test summary, e.g. '19 passed'"
+    ),
+    quality_gate: list[str] | None = typer.Option(
+        None, "--quality-gate", help="Repeat for verified quality gates"
+    ),
+    decision: list[str] | None = typer.Option(
+        None, "--decision", help="Repeat to add an explicit decision"
+    ),
+    failure: list[str] | None = typer.Option(
+        None, "--failure", help="Repeat to add a failed/rejected approach"
+    ),
+    open_question: list[str] | None = typer.Option(
+        None, "--open-question", help="Repeat to add an unresolved question"
+    ),
+    model: str | None = typer.Option(None, "--model"),
+    reasoning: str | None = typer.Option(None, "--reasoning"),
+    retries: int | None = typer.Option(None, "--retries", min=0),
+    input_tokens: int | None = typer.Option(None, "--input-tokens", min=0),
+    cached_input_tokens: int | None = typer.Option(None, "--cached-input-tokens", min=0),
+    output_tokens: int | None = typer.Option(None, "--output-tokens", min=0),
+    credits: float | None = typer.Option(None, "--credits", min=0),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+) -> None:
+    """Capture report/Git evidence, store the stage, and create its handoff."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    if not paths.db_path.exists():
+        raise typer.BadParameter("CXO is not initialized. Run `cxo init` first.")
+    report_path = report or (paths.reports_dir / f"{safe_stage_name(stage)}.md")
+    report_path = report_path if report_path.is_absolute() else root / report_path
+    if not report_path.exists() or not report_path.is_file():
+        raise typer.BadParameter(
+            f"Report file not found: {report_path}. Paste the Codex final report there or use --report."
+        )
+    try:
+        record = finish_capture(
+            root=root,
+            db_path=paths.db_path,
+            stages_dir=paths.stages_dir,
+            stage_id=stage,
+            report_path=report_path.resolve(),
+            status=status,
+            tests=tests,
+            quality_gates=quality_gate,
+            decisions=decision,
+            failed_approaches=failure,
+            open_questions=open_question,
+            model=model,
+            reasoning=reasoning,
+            retries=retries,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            credits=credits,
+        )
+    except FileNotFoundError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    destination = paths.handoffs_dir / f"{safe_stage_name(record.stage_id)}.md"
+    write_handoff(record, destination)
+    latest = paths.handoffs_dir / "latest.md"
+    write_handoff(record, latest)
+    console.print(f"[green]Captured CXO stage[/green] {record.stage_id} ({record.status})")
+    console.print(f"Changed files: {record.changed_files_count}")
+    console.print(f"Handoff: {latest}")
+    console.print("Paste the contents of latest.md into ChatGPT for next-stage assessment.")
 
 
 @baseline_app.command("import")

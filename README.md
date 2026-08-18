@@ -14,16 +14,21 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 
 ## Current status
 
-**Phase 1 foundation.** The repository currently provides:
+**Phase 2 capture + handoff foundation.** The repository currently provides:
 
 - local `.cxo/` project initialization
 - SQLite schema for projects, stages, runs, usage, decisions, failures, files, and procedures
 - Git-state collection
 - Phase-0 baseline JSON validation/import
 - `cxo status`
+- deterministic `cxo handoff` generation from stored stage evidence
+- fresh-stage `cxo capture begin` / `cxo capture finish` workflow
+- conservative parsing of explicitly headed Codex report evidence
+- Git checkpoint and changed-file capture
+- `.cxo/handoffs/latest.md` for copy/paste back into ChatGPT
 - privacy-first defaults
 
-The next product milestone is `cxo handoff`.
+The next product milestone is `cxo preflight`.
 
 ## Quick start
 
@@ -37,6 +42,12 @@ cxo init
 cxo status
 cxo baseline import examples/baseline_stage.example.json
 cxo status
+cxo handoff
+
+# Fresh stage capture
+cxo capture begin M5 --objective "Implement the next verified stage"
+# Run Codex and save its final report to the private path printed by CXO.
+cxo capture finish M5 --status PASS --tests "19 passed"
 ```
 
 ## Why baseline first?
@@ -73,7 +84,7 @@ CXO follows an escalation hierarchy:
 2. optional local or cheap model for extraction/classification
 3. Codex Luna/Terra/Sol only where the coding task requires it
 
-Alternative-model integrations are intentionally not part of Phase 1. Provider selection will be benchmark-driven, not vendor-specific.
+Alternative-model integrations are intentionally not part of Phase 2. Provider selection will be benchmark-driven, not vendor-specific.
 
 ## Roadmap
 
@@ -89,4 +100,4 @@ mypy src/cxo
 
 ## License
 
-TBD before the first public release. No third-party source code is vendored in this Phase-1 foundation.
+TBD before the first public release. No third-party source code is vendored in the current foundation.

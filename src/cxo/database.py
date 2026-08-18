@@ -3,8 +3,15 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import cast
 
-from cxo.models import StageBaseline
+from cxo.models import (
+    ExecutionRecord,
+    StageBaseline,
+    StageStatus,
+    UsageRecord,
+    VerificationRecord,
+)
 
 
 SCHEMA = """
@@ -210,3 +217,95 @@ def counts(db_path: Path) -> dict[str, int]:
             table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
             for table in ("projects", "stages", "runs", "procedures")
         }
+
+
+def get_stage_baseline(db_path: Path, external_stage_id: str | None = None) -> StageBaseline | None:
+    """Load one stored stage, defaulting to the most recently inserted stage."""
+    if not db_path.exists():
+        return None
+    with connect(db_path) as conn:
+        if external_stage_id is None:
+            stage = conn.execute(
+                """
+                SELECT s.*, p.name AS project_name
+                FROM stages s
+                JOIN projects p ON p.project_id = s.project_id
+                ORDER BY s.stage_id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        else:
+            stage = conn.execute(
+                """
+                SELECT s.*, p.name AS project_name
+                FROM stages s
+                JOIN projects p ON p.project_id = s.project_id
+                WHERE s.external_stage_id = ?
+                ORDER BY s.stage_id DESC
+                LIMIT 1
+                """,
+                (external_stage_id,),
+            ).fetchone()
+        if stage is None:
+            return None
+
+        stage_pk = int(stage["stage_id"])
+        run = conn.execute(
+            "SELECT * FROM runs WHERE stage_id=? ORDER BY run_id DESC LIMIT 1", (stage_pk,)
+        ).fetchone()
+        usage = None
+        if run is not None:
+            usage = conn.execute("SELECT * FROM usage WHERE run_id=?", (int(run["run_id"]),)).fetchone()
+        verification = conn.execute(
+            "SELECT * FROM verification WHERE stage_id=?", (stage_pk,)
+        ).fetchone()
+
+        def texts(table: str) -> list[str]:
+            return [
+                str(row["text"])
+                for row in conn.execute(
+                    f"SELECT text FROM {table} WHERE stage_id=? ORDER BY rowid", (stage_pk,)
+                )
+            ]
+
+        files = [
+            str(row["path"])
+            for row in conn.execute(
+                "SELECT path FROM stage_files WHERE stage_id=? ORDER BY stage_file_id", (stage_pk,)
+            )
+        ]
+        quality_gates: list[str] = []
+        if verification is not None:
+            parsed = json.loads(str(verification["quality_gates_json"]))
+            if isinstance(parsed, list):
+                quality_gates = [str(item) for item in parsed]
+
+        return StageBaseline(
+            project=str(stage["project_name"]),
+            stage_id=str(stage["external_stage_id"]),
+            objective=str(stage["objective"]),
+            status=cast(StageStatus, str(stage["status"])),
+            start_commit=stage["start_commit"],
+            end_commit=stage["end_commit"],
+            changed_files_count=stage["changed_files_count"],
+            changed_files=files,
+            verification=VerificationRecord(
+                tests=verification["tests"] if verification is not None else None,
+                quality_gates=quality_gates,
+            ),
+            execution=ExecutionRecord(
+                model=run["model"] if run is not None else None,
+                reasoning=run["reasoning"] if run is not None else None,
+                retries=run["retries"] if run is not None else None,
+            ),
+            usage=UsageRecord(
+                input_tokens=usage["input_tokens"] if usage is not None else None,
+                cached_input_tokens=usage["cached_input_tokens"] if usage is not None else None,
+                output_tokens=usage["output_tokens"] if usage is not None else None,
+                credits=usage["credits"] if usage is not None else None,
+            ),
+            decisions=texts("decisions"),
+            failed_approaches=texts("failures"),
+            open_questions=texts("open_questions"),
+            source_note=stage["source_note"],
+        )

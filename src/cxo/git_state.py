@@ -60,3 +60,25 @@ def collect_git_state(start: Path) -> GitState:
         dirty=bool(changed_files),
         changed_files=changed_files,
     )
+
+
+def changed_files_between(start: Path, base: str, head: str) -> list[str]:
+    """Return committed paths changed between two Git revisions."""
+    root = find_repo_root(start)
+    output = _git(root, "diff", "--name-only", f"{base}..{head}")
+    return [line for line in output.splitlines() if line]
+
+def ensure_local_exclude(start: Path, pattern: str = ".cxo/") -> Path:
+    """Add a local-only Git exclude without modifying the repository's .gitignore."""
+    root = find_repo_root(start)
+    git_path = _git(root, "rev-parse", "--git-path", "info/exclude")
+    exclude_path = Path(git_path)
+    if not exclude_path.is_absolute():
+        exclude_path = root / exclude_path
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+    lines = [line.strip() for line in existing.splitlines()]
+    if pattern not in lines:
+        prefix = "" if not existing or existing.endswith("\n") else "\n"
+        exclude_path.write_text(f"{existing}{prefix}{pattern}\n", encoding="utf-8")
+    return exclude_path

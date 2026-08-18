@@ -20,4 +20,4 @@ mypy src/cxo
 ```
 
 ## Current milestone
-Phase 1 foundation: project initialization, SQLite schema, Git-state collection, and Phase-0 baseline import.
+Phase 2 complete: deterministic handoff plus fresh-stage capture. Next: Phase 3 `cxo preflight`.
