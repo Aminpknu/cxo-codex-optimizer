@@ -66,9 +66,26 @@ def render_handoff(record: StageBaseline) -> str:
             f"- Input tokens: {_value(record.usage.input_tokens)}",
             f"- Cached input tokens: {_value(record.usage.cached_input_tokens)}",
             f"- Output tokens: {_value(record.usage.output_tokens)}",
+            f"- Reasoning output tokens: {_value(record.usage.reasoning_output_tokens)}",
             f"- Credits: {_value(record.usage.credits)}",
         ]
     )
+
+    lines.extend(["", "## Imported run telemetry"])
+    if not record.telemetry_runs:
+        lines.append("None recorded.")
+    for run in record.telemetry_runs:
+        lines.extend(
+            [
+                f"- Source: {run.source_path}",
+                f"  - Status: {run.status}; events: {run.event_count}",
+                f"  - Thread/session: {_value(run.thread_id)} / {_value(run.session_id)}",
+                f"  - Duration seconds: {_value(run.duration_seconds)}",
+                "  - Tokens (input / cached / output / reasoning): "
+                f"{_value(run.usage.input_tokens)} / {_value(run.usage.cached_input_tokens)} / "
+                f"{_value(run.usage.output_tokens)} / {_value(run.usage.reasoning_output_tokens)}",
+            ]
+        )
 
     if record.source_note:
         lines.extend(["", "## Provenance", record.source_note])

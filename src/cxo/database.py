@@ -7,12 +7,13 @@ from typing import cast
 
 from cxo.models import (
     ExecutionRecord,
+    RunStatus,
+    RunTelemetry,
     StageBaseline,
     StageStatus,
     UsageRecord,
     VerificationRecord,
 )
-
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS usage (
     input_tokens INTEGER,
     cached_input_tokens INTEGER,
     output_tokens INTEGER,
+    reasoning_output_tokens INTEGER,
     credits REAL,
     FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
@@ -104,6 +106,26 @@ CREATE TABLE IF NOT EXISTS procedures (
     UNIQUE(project_id, name),
     FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS telemetry_runs (
+    telemetry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stage_id INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    thread_id TEXT,
+    session_id TEXT,
+    status TEXT NOT NULL,
+    event_count INTEGER NOT NULL,
+    started_at TEXT,
+    ended_at TEXT,
+    duration_seconds REAL,
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_output_tokens INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(stage_id) REFERENCES stages(stage_id) ON DELETE CASCADE,
+    UNIQUE(stage_id, source_path)
+);
 """
 
 
@@ -111,13 +133,22 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    _migrate_schema(conn)
     return conn
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Apply additive, idempotent migrations before every CXO database operation."""
+    conn.executescript(SCHEMA)
+    columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(usage)")}
+    if "reasoning_output_tokens" not in columns:
+        conn.execute("ALTER TABLE usage ADD COLUMN reasoning_output_tokens INTEGER")
 
 
 def initialize_database(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with connect(db_path) as conn:
-        conn.executescript(SCHEMA)
+    with connect(db_path):
+        pass
 
 
 def _get_or_create_project(conn: sqlite3.Connection, name: str) -> int:
@@ -171,14 +202,17 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
         run_id = cursor.lastrowid
         conn.execute(
             """
-            INSERT INTO usage(run_id, input_tokens, cached_input_tokens, output_tokens, credits)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO usage(
+                run_id, input_tokens, cached_input_tokens, output_tokens,
+                reasoning_output_tokens, credits
+            ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
                 record.usage.input_tokens,
                 record.usage.cached_input_tokens,
                 record.usage.output_tokens,
+                record.usage.reasoning_output_tokens,
                 record.usage.credits,
             ),
         )
@@ -207,6 +241,46 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
         conn.executemany(
             "INSERT INTO stage_files(stage_id, path) VALUES (?, ?)",
             [(stage_pk, item) for item in record.changed_files],
+        )
+
+
+def import_run_telemetry(
+    db_path: Path, project: str, stage_id: str, telemetry: RunTelemetry
+) -> None:
+    """Attach structured telemetry without changing stored Git or stage evidence."""
+    with connect(db_path) as conn:
+        stage = conn.execute(
+            """
+            SELECT s.stage_id FROM stages s JOIN projects p ON p.project_id=s.project_id
+            WHERE p.name=? AND s.external_stage_id=?
+            """,
+            (project, stage_id),
+        ).fetchone()
+        if stage is None:
+            raise KeyError(f"No stored stage found for: {stage_id}")
+        conn.execute(
+            """
+            INSERT INTO telemetry_runs(
+                stage_id, source_path, thread_id, session_id, status, event_count,
+                started_at, ended_at, duration_seconds, input_tokens, cached_input_tokens,
+                output_tokens, reasoning_output_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(stage_id, source_path) DO UPDATE SET
+                thread_id=excluded.thread_id, session_id=excluded.session_id,
+                status=excluded.status, event_count=excluded.event_count,
+                started_at=excluded.started_at, ended_at=excluded.ended_at,
+                duration_seconds=excluded.duration_seconds, input_tokens=excluded.input_tokens,
+                cached_input_tokens=excluded.cached_input_tokens,
+                output_tokens=excluded.output_tokens,
+                reasoning_output_tokens=excluded.reasoning_output_tokens
+            """,
+            (
+                int(stage["stage_id"]), telemetry.source_path, telemetry.thread_id,
+                telemetry.session_id, telemetry.status, telemetry.event_count,
+                telemetry.started_at, telemetry.ended_at, telemetry.duration_seconds,
+                telemetry.usage.input_tokens, telemetry.usage.cached_input_tokens,
+                telemetry.usage.output_tokens, telemetry.usage.reasoning_output_tokens,
+            ),
         )
 
 
@@ -295,6 +369,34 @@ def get_stage_baseline(
             if isinstance(parsed, list):
                 quality_gates = [str(item) for item in parsed]
 
+        telemetry_table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='telemetry_runs'"
+        ).fetchone()
+        telemetry_rows = []
+        if telemetry_table_exists is not None:
+            telemetry_rows = conn.execute(
+                "SELECT * FROM telemetry_runs WHERE stage_id=? ORDER BY telemetry_id", (stage_pk,)
+            ).fetchall()
+        telemetry_runs = [
+            RunTelemetry(
+                source_path=str(row["source_path"]),
+                thread_id=row["thread_id"],
+                session_id=row["session_id"],
+                status=cast(RunStatus, str(row["status"])),
+                event_count=int(row["event_count"]),
+                started_at=row["started_at"],
+                ended_at=row["ended_at"],
+                duration_seconds=row["duration_seconds"],
+                usage=UsageRecord(
+                    input_tokens=row["input_tokens"],
+                    cached_input_tokens=row["cached_input_tokens"],
+                    output_tokens=row["output_tokens"],
+                    reasoning_output_tokens=row["reasoning_output_tokens"],
+                ),
+            )
+            for row in telemetry_rows
+        ]
+
         return StageBaseline(
             project=str(stage["project_name"]),
             stage_id=str(stage["external_stage_id"]),
@@ -317,8 +419,12 @@ def get_stage_baseline(
                 input_tokens=usage["input_tokens"] if usage is not None else None,
                 cached_input_tokens=usage["cached_input_tokens"] if usage is not None else None,
                 output_tokens=usage["output_tokens"] if usage is not None else None,
+                reasoning_output_tokens=(
+                    usage["reasoning_output_tokens"] if usage is not None else None
+                ),
                 credits=usage["credits"] if usage is not None else None,
             ),
+            telemetry_runs=telemetry_runs,
             decisions=texts("decisions"),
             failed_approaches=texts("failures"),
             open_questions=texts("open_questions"),

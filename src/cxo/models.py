@@ -4,8 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 StageStatus = Literal["PASS", "FAIL", "PARTIAL", "UNKNOWN"]
+RunStatus = Literal["SUCCESS", "FAIL", "UNKNOWN"]
 
 
 class UsageRecord(BaseModel):
@@ -14,6 +14,7 @@ class UsageRecord(BaseModel):
     input_tokens: int | None = Field(default=None, ge=0)
     cached_input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    reasoning_output_tokens: int | None = Field(default=None, ge=0)
     credits: float | None = Field(default=None, ge=0)
 
 
@@ -32,6 +33,22 @@ class VerificationRecord(BaseModel):
     quality_gates: list[str] = Field(default_factory=list)
 
 
+class RunTelemetry(BaseModel):
+    """Structured, non-transcript telemetry imported from one Codex JSONL stream."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str
+    thread_id: str | None = None
+    session_id: str | None = None
+    status: RunStatus = "UNKNOWN"
+    event_count: int = Field(ge=0)
+    started_at: str | None = None
+    ended_at: str | None = None
+    duration_seconds: float | None = Field(default=None, ge=0)
+    usage: UsageRecord = Field(default_factory=UsageRecord)
+
+
 class StageBaseline(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -46,6 +63,7 @@ class StageBaseline(BaseModel):
     verification: VerificationRecord = Field(default_factory=VerificationRecord)
     execution: ExecutionRecord = Field(default_factory=ExecutionRecord)
     usage: UsageRecord = Field(default_factory=UsageRecord)
+    telemetry_runs: list[RunTelemetry] = Field(default_factory=list)
     decisions: list[str] = Field(default_factory=list)
     failed_approaches: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)

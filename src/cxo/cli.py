@@ -19,8 +19,10 @@ from cxo.database import (
     get_stage_baseline,
     get_stage_baselines,
     import_baseline,
+    import_run_telemetry,
     initialize_database,
 )
+from cxo.exec_telemetry import TelemetryParseError, parse_exec_jsonl
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
 from cxo.models import StageBaseline, StageStatus
@@ -37,8 +39,10 @@ from cxo.telemetry import (
 app = typer.Typer(help="CXO — Codex eXecution Optimizer")
 baseline_app = typer.Typer(help="Phase-0 baseline commands")
 capture_app = typer.Typer(help="Capture fresh staged Codex work")
+telemetry_app = typer.Typer(help="Import and view measured Codex exec telemetry")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(capture_app, name="capture")
+app.add_typer(telemetry_app, name="telemetry")
 console = Console()
 
 
@@ -191,6 +195,68 @@ def usage(
         typer.echo(render_usage_json(telemetry))
         return
     _render_usage_text(telemetry)
+
+
+@telemetry_app.command("import")
+def telemetry_import(
+    file: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    stage: str = typer.Option(..., "--stage", help="Stored CXO stage ID"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+) -> None:
+    """Import structured telemetry from a completed ``codex exec --json`` artifact."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    if not paths.db_path.exists():
+        raise typer.BadParameter("CXO is not initialized. Run `cxo init` first.")
+    initialize_database(paths.db_path)
+    try:
+        telemetry = parse_exec_jsonl(file)
+        import_run_telemetry(paths.db_path, root.name, stage, telemetry)
+    except TelemetryParseError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except KeyError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"[green]Imported CXO telemetry[/green] for {stage}")
+    console.print(f"Events: {telemetry.event_count}; status: {telemetry.status}")
+    console.print(
+        "Completed-turn token fields are summed once per unique turn; credits are not inferred."
+    )
+
+
+@telemetry_app.command("show")
+def telemetry_show(
+    stage: str = typer.Option(..., "--stage", help="Stored CXO stage ID"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+) -> None:
+    """Show structured telemetry already attached to a stored CXO stage."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    record = get_stage_baseline(paths.db_path, stage, root.name)
+    if record is None:
+        raise typer.BadParameter(f"No stored stage found for: {stage}")
+    table = Table(title=f"CXO Telemetry: {stage}")
+    table.add_column("Source")
+    table.add_column("Status")
+    table.add_column("Events")
+    table.add_column("Input / cached / output / reasoning")
+    if not record.telemetry_runs:
+        table.add_row("unknown", "unknown", "unknown", "unknown")
+    for run in record.telemetry_runs:
+        table.add_row(
+            run.source_path,
+            run.status,
+            str(run.event_count),
+            " / ".join(
+                str(value) if value is not None else "unknown"
+                for value in (
+                    run.usage.input_tokens,
+                    run.usage.cached_input_tokens,
+                    run.usage.output_tokens,
+                    run.usage.reasoning_output_tokens,
+                )
+            ),
+        )
+    console.print(table)
 
 
 @app.command()

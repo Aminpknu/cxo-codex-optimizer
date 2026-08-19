@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"thread-1","session_id":"session-1","timestamp":"2026-08-19T10:00:00Z"}
+{"type":"turn.started","timestamp":"2026-08-19T10:00:02Z"}
+{"type":"turn.completed","turn":{"id":"turn-1"},"usage":{"input_tokens":100,"cached_input_tokens":25,"output_tokens":50,"reasoning_output_tokens":10},"timestamp":"2026-08-19T10:00:12Z"}
+{"type":"turn.completed","turn":{"id":"turn-1"},"usage":{"input_tokens":100,"cached_input_tokens":25,"output_tokens":50,"reasoning_output_tokens":10},"timestamp":"2026-08-19T10:00:12Z"}
+{"type":"turn.completed","turn":{"id":"turn-2"},"usage":{"input_tokens":20,"output_tokens":5},"timestamp":"2026-08-19T10:00:20Z"}
