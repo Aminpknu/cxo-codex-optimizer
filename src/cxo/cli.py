@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from cxo import __version__
+from cxo.app_server import AppServerClient, AppServerError
 from cxo.capture import begin_capture, finish_capture, safe_stage_name
 from cxo.config import ProjectPaths, default_config_text
 from cxo.database import (
@@ -24,6 +25,14 @@ from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, fin
 from cxo.handoff import write_handoff
 from cxo.models import StageBaseline, StageStatus
 from cxo.preflight import rank_procedures, rank_stages, render_preflight, write_preflight
+from cxo.telemetry import (
+    AccountTelemetry,
+    format_reset_timestamp,
+    format_unknown,
+    parse_telemetry,
+    remaining_percent,
+    render_usage_json,
+)
 
 app = typer.Typer(help="CXO — Codex eXecution Optimizer")
 baseline_app = typer.Typer(help="Phase-0 baseline commands")
@@ -124,6 +133,64 @@ def status(
     table.add_row("Runs", str(db_counts["runs"]))
     table.add_row("Procedures", str(db_counts["procedures"]))
     console.print(table)
+
+
+def _acquire_usage_telemetry() -> AccountTelemetry:
+    """Acquire once so text and JSON render exactly the same telemetry object."""
+    try:
+        with AppServerClient() as client:
+            rate_limits, account_usage = client.read_account_telemetry()
+    except AppServerError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    return parse_telemetry(rate_limits, account_usage)
+
+
+def _render_usage_text(telemetry: AccountTelemetry) -> None:
+    table = Table(title="CXO Codex Account Usage")
+    table.add_column("Bucket")
+    table.add_column("Used")
+    table.add_column("Remaining")
+    table.add_column("Window")
+    table.add_column("Resets (local)")
+    table.add_column("Reached")
+    if telemetry.rate_limits:
+        for bucket in telemetry.rate_limits:
+            if bucket.bucket_id and bucket.name:
+                label = f"{bucket.bucket_id} ({bucket.name})"
+            else:
+                label = bucket.bucket_id or bucket.name or "unknown"
+            used = "unknown" if bucket.used_percent is None else f"{bucket.used_percent:g}%"
+            remaining = remaining_percent(bucket.used_percent)
+            remaining_text = "unknown" if remaining is None else f"{remaining:g}%"
+            table.add_row(
+                label,
+                used,
+                remaining_text,
+                format_unknown(bucket.window_duration),
+                format_reset_timestamp(bucket.resets_at),
+                format_unknown(bucket.reached),
+            )
+    else:
+        table.add_row("unknown", "unknown", "unknown", "unknown", "unknown", "unknown")
+    console.print(table)
+    console.print("Account usage summary:")
+    console.print_json(json.dumps(telemetry.usage, default=str))
+    console.print(
+        "Note: quota percentages are not exact token cost and this command does not consume "
+        "reset credits."
+    )
+
+
+@app.command()
+def usage(
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Read current account telemetry through the local Codex App Server only."""
+    telemetry = _acquire_usage_telemetry()
+    if json_output:
+        typer.echo(render_usage_json(telemetry))
+        return
+    _render_usage_text(telemetry)
 
 
 @app.command()

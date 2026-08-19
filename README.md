@@ -21,6 +21,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 - Git-state collection
 - Phase-0 baseline JSON validation/import
 - `cxo status`
+- `cxo usage` read-only account telemetry via the local Codex App Server
 - deterministic `cxo handoff` generation from stored stage evidence
 - fresh-stage `cxo capture begin` / `cxo capture finish` workflow
 - conservative parsing of explicitly headed Codex report evidence
@@ -40,6 +41,7 @@ pip install -e ".[dev]"
 
 cxo init
 cxo status
+cxo usage
 cxo baseline import examples/baseline_stage.example.json
 cxo status
 cxo handoff
@@ -75,6 +77,10 @@ Real Codex history and local optimizer state live under `.cxo/`, which is ignore
 Public examples must be synthetic or deliberately sanitized.
 
 Third-party cloud providers are **disabled by default** in the generated config.
+
+`cxo usage` starts the installed local `codex app-server` and uses its standard JSONL
+account endpoints. It does not run a Codex task, read or print `auth.json`, modify the
+repository, or consume reset credits. Use `cxo usage --json` for a machine-readable view.
 
 ## Architecture direction
 
