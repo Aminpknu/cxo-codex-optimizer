@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS stages (
     status TEXT NOT NULL,
     start_commit TEXT,
     end_commit TEXT,
+    capture_started_at TEXT,
+    capture_finished_at TEXT,
     changed_files_count INTEGER,
     source_note TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -54,6 +56,7 @@ CREATE TABLE IF NOT EXISTS usage (
     run_id INTEGER NOT NULL UNIQUE,
     input_tokens INTEGER,
     cached_input_tokens INTEGER,
+    cache_write_input_tokens INTEGER,
     output_tokens INTEGER,
     reasoning_output_tokens INTEGER,
     credits REAL,
@@ -111,6 +114,9 @@ CREATE TABLE IF NOT EXISTS telemetry_runs (
     telemetry_id INTEGER PRIMARY KEY AUTOINCREMENT,
     stage_id INTEGER NOT NULL,
     source_path TEXT NOT NULL,
+    source TEXT,
+    role TEXT,
+    parent_thread_id TEXT,
     thread_id TEXT,
     session_id TEXT,
     status TEXT NOT NULL,
@@ -120,8 +126,10 @@ CREATE TABLE IF NOT EXISTS telemetry_runs (
     duration_seconds REAL,
     input_tokens INTEGER,
     cached_input_tokens INTEGER,
+    cache_write_input_tokens INTEGER,
     output_tokens INTEGER,
     reasoning_output_tokens INTEGER,
+    model_effort_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(stage_id) REFERENCES stages(stage_id) ON DELETE CASCADE,
     UNIQUE(stage_id, source_path)
@@ -140,9 +148,25 @@ def connect(db_path: Path) -> sqlite3.Connection:
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Apply additive, idempotent migrations before every CXO database operation."""
     conn.executescript(SCHEMA)
-    columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(usage)")}
-    if "reasoning_output_tokens" not in columns:
-        conn.execute("ALTER TABLE usage ADD COLUMN reasoning_output_tokens INTEGER")
+    def ensure(table: str, column: str, definition: str) -> None:
+        columns = {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    ensure("usage", "reasoning_output_tokens", "INTEGER")
+    ensure("usage", "cache_write_input_tokens", "INTEGER")
+    stage_columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(stages)")}
+    for column in ("capture_started_at", "capture_finished_at"):
+        if column not in stage_columns:
+            conn.execute(f"ALTER TABLE stages ADD COLUMN {column} TEXT")
+    for column, definition in (
+        ("source", "TEXT"),
+        ("role", "TEXT"),
+        ("parent_thread_id", "TEXT"),
+        ("cache_write_input_tokens", "INTEGER"),
+        ("model_effort_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
+        ensure("telemetry_runs", column, definition)
 
 
 def initialize_database(db_path: Path) -> None:
@@ -165,13 +189,16 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
             """
             INSERT INTO stages(
                 project_id, external_stage_id, objective, status,
-                start_commit, end_commit, changed_files_count, source_note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                start_commit, end_commit, capture_started_at, capture_finished_at,
+                changed_files_count, source_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(project_id, external_stage_id) DO UPDATE SET
                 objective=excluded.objective,
                 status=excluded.status,
                 start_commit=excluded.start_commit,
                 end_commit=excluded.end_commit,
+                capture_started_at=excluded.capture_started_at,
+                capture_finished_at=excluded.capture_finished_at,
                 changed_files_count=excluded.changed_files_count,
                 source_note=excluded.source_note
             """,
@@ -182,6 +209,8 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
                 record.status,
                 record.start_commit,
                 record.end_commit,
+                record.capture_started_at,
+                record.capture_finished_at,
                 record.changed_files_count,
                 record.source_note,
             ),
@@ -203,14 +232,15 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
         conn.execute(
             """
             INSERT INTO usage(
-                run_id, input_tokens, cached_input_tokens, output_tokens,
-                reasoning_output_tokens, credits
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                run_id, input_tokens, cached_input_tokens, cache_write_input_tokens,
+                output_tokens, reasoning_output_tokens, credits
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
                 record.usage.input_tokens,
                 record.usage.cached_input_tokens,
+                record.usage.cache_write_input_tokens,
                 record.usage.output_tokens,
                 record.usage.reasoning_output_tokens,
                 record.usage.credits,
@@ -261,25 +291,30 @@ def import_run_telemetry(
         conn.execute(
             """
             INSERT INTO telemetry_runs(
-                stage_id, source_path, thread_id, session_id, status, event_count,
+                stage_id, source_path, source, role, parent_thread_id, thread_id, session_id, status, event_count,
                 started_at, ended_at, duration_seconds, input_tokens, cached_input_tokens,
-                output_tokens, reasoning_output_tokens
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cache_write_input_tokens, output_tokens, reasoning_output_tokens, model_effort_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(stage_id, source_path) DO UPDATE SET
+                source=excluded.source, role=excluded.role, parent_thread_id=excluded.parent_thread_id,
                 thread_id=excluded.thread_id, session_id=excluded.session_id,
                 status=excluded.status, event_count=excluded.event_count,
                 started_at=excluded.started_at, ended_at=excluded.ended_at,
                 duration_seconds=excluded.duration_seconds, input_tokens=excluded.input_tokens,
                 cached_input_tokens=excluded.cached_input_tokens,
+                cache_write_input_tokens=excluded.cache_write_input_tokens,
                 output_tokens=excluded.output_tokens,
-                reasoning_output_tokens=excluded.reasoning_output_tokens
+                reasoning_output_tokens=excluded.reasoning_output_tokens,
+                model_effort_json=excluded.model_effort_json
             """,
             (
-                int(stage["stage_id"]), telemetry.source_path, telemetry.thread_id,
-                telemetry.session_id, telemetry.status, telemetry.event_count,
+                int(stage["stage_id"]), telemetry.source_path, telemetry.source, telemetry.role,
+                telemetry.parent_thread_id, telemetry.thread_id, telemetry.session_id,
+                telemetry.status, telemetry.event_count,
                 telemetry.started_at, telemetry.ended_at, telemetry.duration_seconds,
                 telemetry.usage.input_tokens, telemetry.usage.cached_input_tokens,
-                telemetry.usage.output_tokens, telemetry.usage.reasoning_output_tokens,
+                telemetry.usage.cache_write_input_tokens, telemetry.usage.output_tokens,
+                telemetry.usage.reasoning_output_tokens, json.dumps(telemetry.model_effort_transitions),
             ),
         )
 
@@ -380,6 +415,9 @@ def get_stage_baseline(
         telemetry_runs = [
             RunTelemetry(
                 source_path=str(row["source_path"]),
+                source=row["source"],
+                role=row["role"],
+                parent_thread_id=row["parent_thread_id"],
                 thread_id=row["thread_id"],
                 session_id=row["session_id"],
                 status=cast(RunStatus, str(row["status"])),
@@ -387,9 +425,13 @@ def get_stage_baseline(
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 duration_seconds=row["duration_seconds"],
+                model_effort_transitions=[
+                    tuple(item) for item in json.loads(str(row["model_effort_json"]))
+                ],
                 usage=UsageRecord(
                     input_tokens=row["input_tokens"],
                     cached_input_tokens=row["cached_input_tokens"],
+                    cache_write_input_tokens=row["cache_write_input_tokens"],
                     output_tokens=row["output_tokens"],
                     reasoning_output_tokens=row["reasoning_output_tokens"],
                 ),
@@ -404,6 +446,8 @@ def get_stage_baseline(
             status=cast(StageStatus, str(stage["status"])),
             start_commit=stage["start_commit"],
             end_commit=stage["end_commit"],
+            capture_started_at=stage["capture_started_at"],
+            capture_finished_at=stage["capture_finished_at"],
             changed_files_count=stage["changed_files_count"],
             changed_files=files,
             verification=VerificationRecord(
@@ -418,6 +462,9 @@ def get_stage_baseline(
             usage=UsageRecord(
                 input_tokens=usage["input_tokens"] if usage is not None else None,
                 cached_input_tokens=usage["cached_input_tokens"] if usage is not None else None,
+                cache_write_input_tokens=(
+                    usage["cache_write_input_tokens"] if usage is not None else None
+                ),
                 output_tokens=usage["output_tokens"] if usage is not None else None,
                 reasoning_output_tokens=(
                     usage["reasoning_output_tokens"] if usage is not None else None

@@ -223,6 +223,8 @@ def finish_capture(
         status=status,
         start_commit=session.start_commit,
         end_commit=git_state.commit,
+        capture_started_at=session.started_at,
+        capture_finished_at=datetime.now(timezone.utc).isoformat(),
         changed_files_count=len(changed_files),
         changed_files=changed_files,
         verification=VerificationRecord(tests=tests or parsed_tests, quality_gates=merged_gates),

@@ -13,6 +13,7 @@ class UsageRecord(BaseModel):
 
     input_tokens: int | None = Field(default=None, ge=0)
     cached_input_tokens: int | None = Field(default=None, ge=0)
+    cache_write_input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     reasoning_output_tokens: int | None = Field(default=None, ge=0)
     credits: float | None = Field(default=None, ge=0)
@@ -39,6 +40,9 @@ class RunTelemetry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_path: str
+    source: str | None = None
+    role: str | None = None
+    parent_thread_id: str | None = None
     thread_id: str | None = None
     session_id: str | None = None
     status: RunStatus = "UNKNOWN"
@@ -46,6 +50,7 @@ class RunTelemetry(BaseModel):
     started_at: str | None = None
     ended_at: str | None = None
     duration_seconds: float | None = Field(default=None, ge=0)
+    model_effort_transitions: list[tuple[str | None, str | None]] = Field(default_factory=list)
     usage: UsageRecord = Field(default_factory=UsageRecord)
 
 
@@ -58,6 +63,8 @@ class StageBaseline(BaseModel):
     status: StageStatus = "UNKNOWN"
     start_commit: str | None = None
     end_commit: str | None = None
+    capture_started_at: str | None = None
+    capture_finished_at: str | None = None
     changed_files_count: int | None = Field(default=None, ge=0)
     changed_files: list[str] = Field(default_factory=list)
     verification: VerificationRecord = Field(default_factory=VerificationRecord)

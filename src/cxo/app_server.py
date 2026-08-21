@@ -200,3 +200,7 @@ class AppServerClient:
         except AppServerError:
             account_usage = None
         return rate_limits, account_usage
+
+    def list_project_threads(self, cwd: str) -> object:
+        """Read persisted thread metadata only; this never resumes or starts a thread."""
+        return self._request("thread/list", {"cwd": cwd, "limit": 100})

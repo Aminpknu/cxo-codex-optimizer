@@ -22,10 +22,21 @@ from cxo.database import (
     import_run_telemetry,
     initialize_database,
 )
+from cxo.desktop_telemetry import (
+    DesktopThread,
+    descendant_candidate_reason,
+    desktop_threads,
+    enrich_threads_from_rollouts,
+    is_subagent_candidate,
+    parse_desktop_rollout,
+    rollout_thread_source,
+    root_candidate_reason,
+    select_root_thread,
+)
 from cxo.exec_telemetry import TelemetryParseError, parse_exec_jsonl
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
-from cxo.models import StageBaseline, StageStatus
+from cxo.models import RunTelemetry, StageBaseline, StageStatus
 from cxo.preflight import rank_procedures, rank_stages, render_preflight, write_preflight
 from cxo.telemetry import (
     AccountTelemetry,
@@ -257,6 +268,176 @@ def telemetry_show(
             ),
         )
     console.print(table)
+    for run in record.telemetry_runs:
+        if run.source == "Desktop/vscode":
+            transitions = ", ".join(
+                f"{model or 'unknown'}/{effort or 'unknown'}"
+                for model, effort in run.model_effort_transitions
+            ) or "unknown"
+            console.print(
+                f"Desktop/vscode root/subagent={run.role or 'unknown'}; thread={run.thread_id or 'unknown'}; "
+                f"parent={run.parent_thread_id or 'unknown'}; window={run.started_at or 'unknown'}..{run.ended_at or 'unknown'}; "
+                f"model/effort={transitions}; cache-write input={run.usage.cache_write_input_tokens if run.usage.cache_write_input_tokens is not None else 'unknown'}; credits=unknown"
+            )
+    desktop_runs = [run for run in record.telemetry_runs if run.source == "Desktop/vscode"]
+    if desktop_runs:
+        fields = (
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_write_input_tokens",
+            "output_tokens",
+            "reasoning_output_tokens",
+        )
+
+        def totals(role: str | None) -> str:
+            selected = [run for run in desktop_runs if role is None or run.role == role]
+            values: list[str] = []
+            for field in fields:
+                numbers = [getattr(run.usage, field) for run in selected]
+                total = sum(number for number in numbers if number is not None)
+                values.append(f"{field}={total if len(numbers) == sum(number is not None for number in numbers) else 'unknown'}")
+            return ", ".join(values)
+
+        console.print(f"Desktop root usage: {totals('root')}")
+        console.print(f"Desktop descendant usage: {totals('subagent')}")
+        console.print(f"Desktop total stage usage: {totals(None)}; credits=unknown")
+
+
+@telemetry_app.command("desktop")
+def telemetry_desktop(
+    stage: str = typer.Option(..., "--stage"),
+    thread_id: str | None = typer.Option(None, "--thread-id"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    path: Path = typer.Option(Path("."), "--project"),
+) -> None:
+    """Read Desktop rollout token metadata; never resume or start a Codex thread."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    record = get_stage_baseline(paths.db_path, stage, root.name)
+    if record is None:
+        raise typer.BadParameter(f"No stored stage found for: {stage}")
+    if not record.capture_started_at or not record.capture_finished_at:
+        raise typer.BadParameter("Stage has no complete trustworthy capture window.")
+    try:
+        with AppServerClient() as client:
+            raw = client.list_project_threads(str(root))
+    except AppServerError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    data = raw.get("data", []) if isinstance(raw, dict) else []
+    threads = enrich_threads_from_rollouts(desktop_threads(data, str(root)))
+    root_diagnostics: list[tuple[DesktopThread, str]] = []
+    root_telemetry_by_id: dict[str, RunTelemetry] = {}
+    root_candidates: list[DesktopThread] = []
+    for thread in threads:
+        rollout_source = thread.thread_source or rollout_thread_source(thread.rollout_path)
+        reason = root_candidate_reason(
+            thread, record.capture_started_at, record.capture_finished_at, rollout_source
+        )
+        if reason is not None:
+            root_diagnostics.append((thread, reason))
+            continue
+        root_candidates.append(thread)
+        parsed = parse_desktop_rollout(
+            thread.rollout_path, record.capture_started_at, record.capture_finished_at, thread.thread_id
+        )
+        if parsed.event_count:
+            root_telemetry_by_id[thread.thread_id] = parsed
+        else:
+            root_diagnostics.append((thread, "no eligible token events"))
+    try:
+        selected = select_root_thread(
+            threads if thread_id is not None else root_candidates,
+            record.capture_started_at,
+            record.capture_finished_at,
+            thread_id,
+            {key for key, value in root_telemetry_by_id.items() if value.event_count},
+        )
+    except ValueError as exc:
+        if dry_run:
+            console.print("Desktop root candidate diagnostics:")
+            for thread, reason in root_diagnostics:
+                console.print(f"- thread={thread.thread_id}; excluded; reason={reason}")
+        raise typer.BadParameter(str(exc)) from exc
+    telemetry = root_telemetry_by_id.get(selected.thread_id) or parse_desktop_rollout(
+        selected.rollout_path,
+        record.capture_started_at,
+        record.capture_finished_at,
+        selected.thread_id,
+    )
+    descendants = []
+    descendant_diagnostics: list[tuple[DesktopThread, str]] = []
+    for child in threads:
+        if child.thread_id == selected.thread_id:
+            continue
+        if not is_subagent_candidate(child):
+            continue
+        reason = descendant_candidate_reason(
+            selected, child, threads, record.capture_started_at, record.capture_finished_at
+        )
+        if reason is not None:
+            descendant_diagnostics.append((child, reason))
+            continue
+        child_telemetry = parse_desktop_rollout(
+            child.rollout_path,
+            record.capture_started_at,
+            record.capture_finished_at,
+            child.thread_id,
+            role="subagent",
+            parent_thread_id=child.parent_thread_id,
+        )
+        if child_telemetry.event_count:
+            descendants.append(child_telemetry)
+            descendant_diagnostics.append((child, "included"))
+        else:
+            descendant_diagnostics.append((child, "no eligible token events"))
+    if not dry_run:
+        import_run_telemetry(paths.db_path, root.name, stage, telemetry)
+        for child_telemetry in descendants:
+            import_run_telemetry(paths.db_path, root.name, stage, child_telemetry)
+    if dry_run:
+        def usage_text(runs: list[RunTelemetry]) -> str:
+            fields = (
+                "input_tokens",
+                "cached_input_tokens",
+                "cache_write_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            )
+            values: list[str] = []
+            for field in fields:
+                numbers = [getattr(run.usage, field) for run in runs]
+                value = sum(number for number in numbers if number is not None)
+                rendered = value if numbers and all(number is not None for number in numbers) else "unknown"
+                values.append(f"{field}={rendered}")
+            return ", ".join(values)
+
+        console.print("Desktop telemetry dry run")
+        console.print(f"Stage: {stage}")
+        console.print(f"Stage window: {record.capture_started_at} .. {record.capture_finished_at}")
+        console.print(f"Selected root thread: {selected.thread_id}")
+        console.print(f"Source: {telemetry.source or 'unknown'}")
+        console.print(f"Model/effort transitions: {telemetry.model_effort_transitions or 'unknown'}")
+        console.print(f"Root token events: {telemetry.event_count}")
+        console.print(f"Root usage: {usage_text([telemetry])}")
+        console.print(f"Descendants included: {len(descendants)}")
+        console.print(f"Descendant aggregate usage: {usage_text(descendants)}")
+        console.print(f"Total stage usage: {usage_text([telemetry, *descendants])}; credits=unknown")
+        console.print("Per-thread provenance:")
+        for run in [telemetry, *descendants]:
+            console.print(
+                f"- {run.role}: thread={run.thread_id}; parent={run.parent_thread_id or 'none'}; "
+                f"events={run.event_count}; source={run.source}; window={run.started_at}..{run.ended_at}"
+            )
+        console.print(f"Subagent candidates considered: {len(descendant_diagnostics)}")
+        for child, reason in descendant_diagnostics:
+            console.print(f"- thread={child.thread_id}; reason={reason}")
+        console.print("Dry run; no telemetry persisted.")
+    else:
+        console.print(
+            f"Desktop root thread: {selected.thread_id}; descendants included: {len(descendants)}; "
+            f"root token events: {telemetry.event_count}"
+        )
+        console.print("Desktop telemetry imported.")
 
 
 @app.command()
