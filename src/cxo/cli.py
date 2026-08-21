@@ -33,6 +33,7 @@ from cxo.desktop_telemetry import (
     root_candidate_reason,
     select_root_thread,
 )
+from cxo.doctor import acquire_doctor_checks, doctor_ok
 from cxo.exec_telemetry import TelemetryParseError, parse_exec_jsonl
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
@@ -68,6 +69,37 @@ def _resolve_root(path: Path) -> Path:
 def version() -> None:
     """Print the CXO version."""
     typer.echo(__version__)
+
+
+@app.command()
+def doctor(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Check the local CXO/Codex environment without changing it."""
+    root, checks = acquire_doctor_checks(path)
+    ok = doctor_ok(checks)
+    payload = {
+        "project_root": str(root),
+        "ok": ok,
+        "checks": [check.to_dict() for check in checks],
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        status_colors = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}
+        table = Table(title="CXO Doctor")
+        table.add_column("Check")
+        table.add_column("Status")
+        table.add_column("Detail")
+        table.add_column("Hint")
+        for check in checks:
+            status = f"[{status_colors[check.status]}]{check.status}[/]"
+            table.add_row(check.name, status, check.detail, check.hint or "")
+        console.print(table)
+        console.print("Mandatory failures cause a non-zero exit; WARN checks are advisory.")
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 @app.command()

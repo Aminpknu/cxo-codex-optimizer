@@ -41,6 +41,7 @@ pip install -e ".[dev]"
 
 cxo init
 cxo status
+cxo doctor
 cxo usage
 cxo baseline import examples/baseline_stage.example.json
 cxo status
@@ -81,6 +82,13 @@ Third-party cloud providers are **disabled by default** in the generated config.
 `cxo usage` starts the installed local `codex app-server` and uses its standard JSONL
 account endpoints. It does not run a Codex task, read or print `auth.json`, modify the
 repository, or consume reset credits. Use `cxo usage --json` for a machine-readable view.
+
+`cxo doctor` is a deterministic, read-only local health check. It verifies Python, the CXO
+package, Git state, private `.cxo` state, the SQLite database, and safe Codex CLI/App Server
+capabilities without starting an agent or calling an external service. Use `cxo doctor --json`
+for the same structured results. Python, package, repository, initialized database, Codex, and
+privacy checks are mandatory; a dirty working tree and a pending additive database migration are
+advisory warnings.
 
 ## Architecture direction
 
