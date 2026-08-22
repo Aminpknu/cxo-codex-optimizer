@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
@@ -135,6 +136,27 @@ CREATE TABLE IF NOT EXISTS telemetry_runs (
     UNIQUE(stage_id, source_path)
 );
 """
+
+
+@dataclass(frozen=True)
+class StageSummary:
+    """The compact, read-only representation used by ``cxo stages``."""
+
+    stage_id: str
+    status: str
+    objective: str
+    start_commit: str | None
+    end_commit: str | None
+    model: str | None
+    reasoning: str | None
+    input_tokens: int | None
+    cached_input_tokens: int | None
+    output_tokens: int | None
+    measured_telemetry: bool
+    capture_finished_at: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -327,6 +349,67 @@ def counts(db_path: Path) -> dict[str, int]:
             table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
             for table in ("projects", "stages", "runs", "procedures")
         }
+
+
+def get_stage_summaries(
+    db_path: Path, project: str, *, status: str | None = None, limit: int | None = None
+) -> list[StageSummary]:
+    """Return compact project-scoped stage history without interpreting missing values.
+
+    Stages with a capture completion timestamp sort newest-first by that timestamp. Older
+    records without one fall back to their insertion timestamp and finally SQLite stage ID.
+    """
+    if not db_path.exists():
+        return []
+    where = "WHERE p.name = ?"
+    parameters: list[object] = [project]
+    if status is not None:
+        where += " AND s.status = ?"
+        parameters.append(status)
+    query = f"""
+        SELECT
+            s.external_stage_id, s.status, s.objective, s.start_commit, s.end_commit,
+            s.capture_finished_at, r.model, r.reasoning,
+            u.input_tokens, u.cached_input_tokens, u.output_tokens,
+            EXISTS(
+                SELECT 1 FROM telemetry_runs tr WHERE tr.stage_id = s.stage_id
+            ) AS measured_telemetry
+        FROM stages s
+        JOIN projects p ON p.project_id = s.project_id
+        LEFT JOIN runs r ON r.run_id = (
+            SELECT r2.run_id FROM runs r2 WHERE r2.stage_id = s.stage_id
+            ORDER BY r2.run_id DESC LIMIT 1
+        )
+        LEFT JOIN usage u ON u.run_id = r.run_id
+        {where}
+        ORDER BY
+            CASE WHEN s.capture_finished_at IS NULL THEN 1 ELSE 0 END,
+            s.capture_finished_at DESC,
+            s.created_at DESC,
+            s.stage_id DESC
+    """
+    if limit is not None:
+        query += " LIMIT ?"
+        parameters.append(limit)
+    with connect(db_path) as conn:
+        rows = conn.execute(query, parameters).fetchall()
+    return [
+        StageSummary(
+            stage_id=str(row["external_stage_id"]),
+            status=str(row["status"]),
+            objective=str(row["objective"]),
+            start_commit=row["start_commit"],
+            end_commit=row["end_commit"],
+            model=row["model"],
+            reasoning=row["reasoning"],
+            input_tokens=row["input_tokens"],
+            cached_input_tokens=row["cached_input_tokens"],
+            output_tokens=row["output_tokens"],
+            measured_telemetry=bool(row["measured_telemetry"]),
+            capture_finished_at=row["capture_finished_at"],
+        )
+        for row in rows
+    ]
 
 
 def get_stage_baseline(

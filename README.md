@@ -22,6 +22,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 - Phase-0 baseline JSON validation/import
 - `cxo status`
 - `cxo usage` read-only account telemetry via the local Codex App Server
+- `cxo stages` read-only, project-scoped stage history
 - deterministic `cxo handoff` generation from stored stage evidence
 - fresh-stage `cxo capture begin` / `cxo capture finish` workflow
 - conservative parsing of explicitly headed Codex report evidence
@@ -45,6 +46,9 @@ cxo doctor
 cxo usage
 cxo baseline import examples/baseline_stage.example.json
 cxo status
+cxo stages
+cxo stages --status PASS --limit 10
+cxo stages --json
 cxo handoff
 
 # Fresh stage capture
@@ -82,6 +86,11 @@ Third-party cloud providers are **disabled by default** in the generated config.
 `cxo usage` starts the installed local `codex app-server` and uses its standard JSONL
 account endpoints. It does not run a Codex task, read or print `auth.json`, modify the
 repository, or consume reset credits. Use `cxo usage --json` for a machine-readable view.
+
+`cxo stages` only reads the selected project's stored stage records. It renders unknown
+execution and token values as `unknown` (or `null` in JSON), and orders finished captures
+newest first; legacy records without a completion timestamp fall back to insertion time,
+then their SQLite stage ID.
 
 `cxo doctor` is a deterministic, read-only local health check. It verifies Python, the CXO
 package, Git state, private `.cxo` state, the SQLite database, and safe Codex CLI/App Server

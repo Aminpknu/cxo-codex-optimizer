@@ -18,6 +18,7 @@ from cxo.database import (
     get_procedures,
     get_stage_baseline,
     get_stage_baselines,
+    get_stage_summaries,
     import_baseline,
     import_run_telemetry,
     initialize_database,
@@ -180,6 +181,63 @@ def status(
     table.add_row("Runs", str(db_counts["runs"]))
     table.add_row("Procedures", str(db_counts["procedures"]))
     console.print(table)
+
+
+def _terminal_objective(objective: str, maximum: int = 72) -> str:
+    """Flatten and truncate a stored objective without splitting terminal output."""
+    compact = " ".join(objective.split())
+    return compact if len(compact) <= maximum else f"{compact[: maximum - 1]}…"
+
+
+def _unknown(value: object | None) -> str:
+    return "unknown" if value is None else str(value)
+
+
+@app.command()
+def stages(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Maximum stages to show"),
+    status: str | None = typer.Option(None, "--status", help="Filter to PASS or FAIL"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """List stored CXO stages for one project without changing project evidence."""
+    normalized_status = status.upper() if status is not None else None
+    if normalized_status not in {None, "PASS", "FAIL"}:
+        raise typer.BadParameter("status must be PASS or FAIL", param_hint="--status")
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    records = get_stage_summaries(
+        paths.db_path, root.name, status=normalized_status, limit=limit
+    )
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {"project_root": str(root), "stages": [record.to_dict() for record in records]},
+                indent=2,
+            )
+        )
+        return
+    if not records:
+        console.print("No stored CXO stages for this project.")
+        return
+    console.print("CXO Stage History (newest first)")
+    for record in records:
+        console.print(f"{record.stage_id} ({record.status}): {_terminal_objective(record.objective)}")
+        console.print(
+            f"  commits: {_unknown(record.start_commit)} -> {_unknown(record.end_commit)}"
+        )
+        console.print(
+            f"  execution: model={_unknown(record.model)}; "
+            f"reasoning={_unknown(record.reasoning)}"
+        )
+        console.print(
+            f"  tokens: input={_unknown(record.input_tokens)}; "
+            f"cached_input={_unknown(record.cached_input_tokens)}; "
+            f"output={_unknown(record.output_tokens)}"
+        )
+        console.print(
+            f"  measured telemetry: {'yes' if record.measured_telemetry else 'no'}"
+        )
 
 
 def _acquire_usage_telemetry() -> AccountTelemetry:
