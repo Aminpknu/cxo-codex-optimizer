@@ -133,3 +133,122 @@ def test_stages_rejects_invalid_limit_and_status(tmp_path: Path) -> None:
     assert "Invalid value" in invalid_limit.output
     assert invalid_status.exit_code != 0
     assert "status must be PASS or FAIL" in invalid_status.output
+
+
+def test_stages_fills_null_fields_from_unambiguous_imported_telemetry(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(paths.db_path, record("TELEMETRY", tmp_path.name, status="PASS"))
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "TELEMETRY",
+        RunTelemetry(
+            source_path="desktop-rollout.jsonl",
+            source="Desktop/vscode",
+            event_count=38,
+            model_effort_transitions=[("gpt-5.6-terra", "medium")],
+            usage=UsageRecord(
+                input_tokens=2224027,
+                cached_input_tokens=2136576,
+                output_tokens=12260,
+            ),
+        ),
+    )
+
+    text = runner.invoke(app, ["stages", "--project", str(tmp_path)])
+    machine = runner.invoke(app, ["stages", "--project", str(tmp_path), "--json"])
+
+    assert text.exit_code == 0 and machine.exit_code == 0
+    summary = json.loads(machine.output)["stages"][0]
+    assert summary == {
+        "stage_id": "TELEMETRY",
+        "status": "PASS",
+        "objective": "Implement TELEMETRY",
+        "start_commit": None,
+        "end_commit": None,
+        "model": "gpt-5.6-terra",
+        "reasoning": "medium",
+        "input_tokens": 2224027,
+        "cached_input_tokens": 2136576,
+        "output_tokens": 12260,
+        "measured_telemetry": True,
+        "capture_finished_at": None,
+    }
+    assert "model=gpt-5.6-terra; reasoning=medium" in text.output
+    assert "input=2224027; cached_input=2136576; output=12260" in text.output
+
+
+def test_stages_keeps_explicit_values_authoritative_without_double_counting(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(
+        paths.db_path,
+        record(
+            "AUTHORITATIVE",
+            tmp_path.name,
+            execution=ExecutionRecord(model="stage-model", reasoning="high"),
+            usage=UsageRecord(input_tokens=10, cached_input_tokens=3, output_tokens=4),
+        ),
+    )
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "AUTHORITATIVE",
+        RunTelemetry(
+            source_path="desktop-rollout.jsonl",
+            event_count=1,
+            model_effort_transitions=[("telemetry-model", "low")],
+            usage=UsageRecord(input_tokens=100, cached_input_tokens=30, output_tokens=40),
+        ),
+    )
+
+    result = runner.invoke(app, ["stages", "--project", str(tmp_path), "--json"])
+
+    assert result.exit_code == 0
+    summary = json.loads(result.output)["stages"][0]
+    assert (summary["model"], summary["reasoning"]) == ("stage-model", "high")
+    assert (summary["input_tokens"], summary["cached_input_tokens"], summary["output_tokens"]) == (
+        10,
+        3,
+        4,
+    )
+
+
+def test_stages_requires_complete_agreeing_telemetry_and_remains_project_scoped(
+    tmp_path: Path,
+) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(paths.db_path, record("AMBIGUOUS", tmp_path.name))
+    import_baseline(paths.db_path, record("FOREIGN", "other-project"))
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "AMBIGUOUS",
+        RunTelemetry(
+            source_path="root.jsonl",
+            event_count=1,
+            model_effort_transitions=[("gpt-a", "medium")],
+            usage=UsageRecord(input_tokens=2, cached_input_tokens=1, output_tokens=3),
+        ),
+    )
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "AMBIGUOUS",
+        RunTelemetry(
+            source_path="child.jsonl",
+            event_count=1,
+            model_effort_transitions=[("gpt-b", "medium")],
+            usage=UsageRecord(input_tokens=5, cached_input_tokens=2, output_tokens=None),
+        ),
+    )
+
+    result = runner.invoke(app, ["stages", "--project", str(tmp_path), "--json"])
+
+    assert result.exit_code == 0
+    summaries = json.loads(result.output)["stages"]
+    assert [summary["stage_id"] for summary in summaries] == ["AMBIGUOUS"]
+    assert summaries[0]["model"] is None
+    assert summaries[0]["reasoning"] == "medium"
+    assert summaries[0]["input_tokens"] == 7
+    assert summaries[0]["cached_input_tokens"] == 3
+    assert summaries[0]["output_tokens"] is None

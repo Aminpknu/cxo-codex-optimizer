@@ -368,7 +368,8 @@ def get_stage_summaries(
         parameters.append(status)
     query = f"""
         SELECT
-            s.external_stage_id, s.status, s.objective, s.start_commit, s.end_commit,
+            s.stage_id AS stage_pk, s.external_stage_id, s.status, s.objective,
+            s.start_commit, s.end_commit,
             s.capture_finished_at, r.model, r.reasoning,
             u.input_tokens, u.cached_input_tokens, u.output_tokens,
             EXISTS(
@@ -393,6 +394,22 @@ def get_stage_summaries(
         parameters.append(limit)
     with connect(db_path) as conn:
         rows = conn.execute(query, parameters).fetchall()
+        telemetry_by_stage: dict[int, list[RunTelemetry]] = {}
+        if rows:
+            placeholders = ", ".join("?" for _ in rows)
+            telemetry_rows = conn.execute(
+                f"SELECT * FROM telemetry_runs WHERE stage_id IN ({placeholders}) "
+                "ORDER BY telemetry_id",
+                [int(row["stage_pk"]) for row in rows],
+            ).fetchall()
+            for telemetry_row in telemetry_rows:
+                telemetry_by_stage.setdefault(int(telemetry_row["stage_id"]), []).append(
+                    _run_telemetry_from_row(telemetry_row)
+                )
+    resolved_telemetry = {
+        stage_pk: _telemetry_summary(telemetry_runs)
+        for stage_pk, telemetry_runs in telemetry_by_stage.items()
+    }
     return [
         StageSummary(
             stage_id=str(row["external_stage_id"]),
@@ -400,16 +417,95 @@ def get_stage_summaries(
             objective=str(row["objective"]),
             start_commit=row["start_commit"],
             end_commit=row["end_commit"],
-            model=row["model"],
-            reasoning=row["reasoning"],
-            input_tokens=row["input_tokens"],
-            cached_input_tokens=row["cached_input_tokens"],
-            output_tokens=row["output_tokens"],
+            model=row["model"]
+            if row["model"] is not None
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[0],
+            reasoning=row["reasoning"]
+            if row["reasoning"] is not None
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[1],
+            input_tokens=row["input_tokens"]
+            if row["input_tokens"] is not None
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[2],
+            cached_input_tokens=row["cached_input_tokens"]
+            if row["cached_input_tokens"] is not None
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[3],
+            output_tokens=row["output_tokens"]
+            if row["output_tokens"] is not None
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[4],
             measured_telemetry=bool(row["measured_telemetry"]),
             capture_finished_at=row["capture_finished_at"],
         )
         for row in rows
     ]
+
+
+def _run_telemetry_from_row(row: sqlite3.Row) -> RunTelemetry:
+    """Reconstruct one persisted telemetry record without reading transcript content."""
+    return RunTelemetry(
+        source_path=str(row["source_path"]),
+        source=row["source"],
+        role=row["role"],
+        parent_thread_id=row["parent_thread_id"],
+        thread_id=row["thread_id"],
+        session_id=row["session_id"],
+        status=cast(RunStatus, str(row["status"])),
+        event_count=int(row["event_count"]),
+        started_at=row["started_at"],
+        ended_at=row["ended_at"],
+        duration_seconds=row["duration_seconds"],
+        model_effort_transitions=[
+            tuple(item) for item in json.loads(str(row["model_effort_json"]))
+        ],
+        usage=UsageRecord(
+            input_tokens=row["input_tokens"],
+            cached_input_tokens=row["cached_input_tokens"],
+            cache_write_input_tokens=row["cache_write_input_tokens"],
+            output_tokens=row["output_tokens"],
+            reasoning_output_tokens=row["reasoning_output_tokens"],
+        ),
+    )
+
+
+def _telemetry_summary(
+    telemetry_runs: list[RunTelemetry],
+) -> tuple[str | None, str | None, int | None, int | None, int | None]:
+    """Resolve only unambiguous telemetry values using persisted per-run accounting.
+
+    Each telemetry record has already applied its source-specific deduplication before
+    persistence. Token fields therefore sum the distinct stored runs exactly once, but
+    remain unknown if any run lacks that field. Model and reasoning are exposed only
+    when every run reports one unambiguous value for that dimension.
+    """
+    if not telemetry_runs:
+        return None, None, None, None, None
+
+    def agreed_transition_value(index: int) -> str | None:
+        values: list[str] = []
+        for run in telemetry_runs:
+            run_values = {
+                value
+                for transition in run.model_effort_transitions
+                for value in [transition[index]]
+                if isinstance(value, str)
+            }
+            if len(run_values) != 1:
+                return None
+            values.extend(run_values)
+        return values[0] if len(set(values)) == 1 else None
+
+    def total(field: str) -> int | None:
+        values = [cast(int | None, getattr(run.usage, field)) for run in telemetry_runs]
+        if any(value is None for value in values):
+            return None
+        return sum(value for value in values if value is not None)
+
+    return (
+        agreed_transition_value(0),
+        agreed_transition_value(1),
+        total("input_tokens"),
+        total("cached_input_tokens"),
+        total("output_tokens"),
+    )
 
 
 def get_stage_baseline(
