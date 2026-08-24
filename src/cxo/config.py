@@ -7,6 +7,7 @@ from pathlib import Path
 CXO_DIRNAME = ".cxo"
 DB_FILENAME = "cxo.sqlite"
 CONFIG_FILENAME = "config.toml"
+PROVIDERS_FILENAME = "providers.json"
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,11 @@ class ProjectPaths:
     @property
     def config_path(self) -> Path:
         return self.cxo_dir / CONFIG_FILENAME
+
+    @property
+    def providers_path(self) -> Path:
+        """Private provider metadata only; credentials never belong here."""
+        return self.cxo_dir / PROVIDERS_FILENAME
 
     @property
     def stages_dir(self) -> Path:

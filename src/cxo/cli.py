@@ -49,6 +49,8 @@ from cxo.preflight import (
     validate_context_budget,
     write_preflight,
 )
+from cxo.providers import default_provider_config_text, load_registry
+from cxo.routing import route_payload
 from cxo.stage_validation import validate_stage
 from cxo.telemetry import (
     AccountTelemetry,
@@ -137,6 +139,8 @@ def init(
 
     if force or not paths.config_path.exists():
         paths.config_path.write_text(default_config_text(root.name), encoding="utf-8")
+    if force or not paths.providers_path.exists():
+        paths.providers_path.write_text(default_provider_config_text(), encoding="utf-8")
 
     initialize_database(paths.db_path)
     try:
@@ -862,6 +866,93 @@ def preflight(
     console.print(f"Historical stages: {len(records)} considered, {len(selected_stages)} retrieved")
     console.print(f"Preflight: {destination}")
     console.print(f"Latest:    {latest}")
+
+
+def _read_route_prompt(prompt_file: Path) -> str:
+    if not prompt_file.exists() or not prompt_file.is_file():
+        raise typer.BadParameter(f"Prompt file not found: {prompt_file}")
+    prompt = prompt_file.read_text(encoding="utf-8")
+    if not prompt.strip():
+        raise typer.BadParameter(f"Prompt file is empty: {prompt_file}")
+    return prompt
+
+
+def _render_route_text(payload: dict[str, object]) -> None:
+    recommendation = payload["recommendation"]
+    provenance = payload["provenance"]
+    signals = payload["signals"]
+    assert isinstance(recommendation, dict)
+    assert isinstance(provenance, dict)
+    assert isinstance(signals, dict)
+    console.print("CXO Route Advice (advisory only; no task executed)")
+    console.print(f"Recommended tier: {recommendation['tier']}")
+    console.print(f"Confidence: {recommendation['confidence']}")
+    console.print("Reasons:")
+    for reason in recommendation["reasons"]:
+        console.print(f"- {reason}")
+    console.print(f"Human confirmation: {'recommended' if recommendation['human_confirmation_recommended'] else 'not required by policy'}")
+    console.print(f"Include CXO preflight: {'yes' if recommendation['include_preflight'] else 'no'}")
+    console.print(f"Suggested Codex reasoning: {recommendation['suggested_reasoning_effort'] or 'n/a'}")
+    console.print(f"Verified historical matches: {signals['verified_history_count']}")
+    console.print("Escalation conditions:")
+    for condition in recommendation["escalation_conditions"]:
+        console.print(f"- {condition}")
+    console.print(f"Provider config: {provenance['provider_config_source']}")
+    console.print("External provider/model call: no")
+    console.print("Cost: unknown (CXO does not infer credits from tokens or route tier.)")
+
+
+@app.command()
+def providers(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """List normalized provider metadata without reading or printing credentials."""
+    root = _resolve_root(path)
+    models, source, error = load_registry(ProjectPaths(root).providers_path)
+    payload: dict[str, object] = {"project": root.name, "provider_config_source": source, "provider_config_error": error, "models": [model.model_dump() for model in models]}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print("CXO Providers (metadata only; no credentials)")
+    console.print(f"Configuration source: {source}")
+    if error:
+        console.print(f"Configuration warning: {error}")
+    table = Table()
+    table.add_column("Tier")
+    table.add_column("Provider/model")
+    table.add_column("Enabled")
+    table.add_column("Location")
+    table.add_column("Coding")
+    table.add_column("Privacy")
+    for model in models:
+        table.add_row(model.tier, f"{model.provider_id}/{model.model_id}", "yes" if model.enabled else "no", "local" if model.local else "cloud", "yes" if model.coding_capable else "no", model.privacy)
+    console.print(table)
+
+
+@app.command()
+def route(
+    prompt_file: Path = typer.Argument(..., help="UTF-8 file containing the task to advise on"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+    explain: bool = typer.Option(False, "--explain", help="Normal text output is already explanatory"),
+) -> None:
+    """Recommend a normalized execution tier; this P5A command never executes a task."""
+    del explain
+    prompt = _read_route_prompt(prompt_file)
+    root = _resolve_root(path)
+    try:
+        state = collect_git_state(root)
+    except GitError as exc:
+        raise typer.BadParameter(f"Unable to inspect Git state: {exc}") from exc
+    paths = ProjectPaths(root)
+    records = get_stage_baselines(paths.db_path, root.name) if paths.db_path.exists() else []
+    _, source, error = load_registry(paths.providers_path)
+    payload = route_payload(prompt, records, state, source, error)
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    _render_route_text(payload)
 
 
 @capture_app.command("begin")

@@ -14,7 +14,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 
 ## Current status
 
-**Phase 2 capture + handoff foundation.** The repository currently provides:
+**P5A advisory routing foundation.** The repository currently provides:
 
 - local `.cxo/` project initialization
 - SQLite schema for projects, stages, runs, usage, decisions, failures, files, and procedures
@@ -59,6 +59,10 @@ cxo stage compare M4 M5
 cxo stage compare M4 M5 --json
 cxo handoff
 cxo preflight next-task.md --top-k 3 --context-budget-chars 3500
+cxo providers
+cxo providers --json
+cxo route next-task.md
+cxo route next-task.md --json
 
 # Fresh stage capture
 cxo capture begin M5 --objective "Implement the next verified stage"
@@ -130,6 +134,28 @@ advisory warnings.
 project-scoped local evidence. `--top-k` remains a maximum number of relevant historical
 stages, not a quota. `--context-budget-chars` (default: 3500) caps historical context only;
 the verbatim user task is excluded from that budget and appears exactly once.
+
+## Advisory routing (P5A)
+
+`cxo route <prompt-file>` is a deterministic, read-only recommendation. It never runs a task,
+changes Codex settings, calls a model, or spends provider credits. Normal text is already
+explanatory; `--explain` is accepted as an explicit alias. `--json` includes extracted signals,
+considered tiers, rule hits, decision provenance, and `external_call_occurred: false`.
+
+The normalized tiers are `deterministic`, `cheap-local`, `cheap-coding`, `codex-luna`,
+`codex-terra`, and `codex-sol`. The policy only selects deterministic when a known local CXO
+procedure can satisfy the request, uses cheap tiers for clearly bounded low-risk work, and keeps
+destructive, security-sensitive, ambiguous high-impact, and broad architectural work on a
+conservative Codex route with escalation advice.
+
+`cxo providers` lists only provider/model metadata from private `.cxo/providers.json`; the
+generated file starts empty, contains no secrets, and is Git-ignored. Missing or malformed
+configuration safely falls back to disabled normalized placeholders. Optional LiteLLM support is
+an adapter boundary only in P5A and is never called by route advice. Provider privacy metadata is
+shown so a future execution phase can make an informed choice.
+
+Exact monetary cost and weekly Codex-credit use remain unknown unless explicitly measured. CXO
+does not infer credits from tokens and does not claim routing or token savings equal credit savings.
 
 ## Architecture direction
 
