@@ -541,7 +541,7 @@ def get_stage_summaries(
                     _run_telemetry_from_row(telemetry_row)
                 )
     resolved_telemetry = {
-        stage_pk: _telemetry_summary(telemetry_runs)
+        stage_pk: telemetry_summary(telemetry_runs)
         for stage_pk, telemetry_runs in telemetry_by_stage.items()
     }
     return [
@@ -600,7 +600,7 @@ def _run_telemetry_from_row(row: sqlite3.Row) -> RunTelemetry:
     )
 
 
-def _telemetry_summary(
+def telemetry_summary(
     telemetry_runs: list[RunTelemetry],
 ) -> tuple[str | None, str | None, int | None, int | None, int | None, int | None]:
     """Resolve only unambiguous telemetry values using persisted per-run accounting.
@@ -655,7 +655,7 @@ def get_stage_detail(db_path: Path, external_stage_id: str, project: str) -> Sta
         telemetry_cached_input,
         telemetry_output,
         telemetry_reasoning_output,
-    ) = _telemetry_summary(record.telemetry_runs)
+    ) = telemetry_summary(record.telemetry_runs)
     return StageDetail(
         record=record,
         model=record.execution.model if record.execution.model is not None else telemetry_model,

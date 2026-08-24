@@ -49,6 +49,7 @@ from cxo.preflight import (
     validate_context_budget,
     write_preflight,
 )
+from cxo.stage_validation import validate_stage
 from cxo.telemetry import (
     AccountTelemetry,
     format_reset_timestamp,
@@ -360,6 +361,50 @@ def stage_show(
         typer.echo(json.dumps({"project_root": str(root), "stage": payload}, indent=2))
         return
     _render_stage_detail_text(payload)
+
+
+def _render_stage_validation_text(payload: dict[str, object]) -> None:
+    """Render an already-acquired validation result."""
+    console.print(f"CXO Stage Validation: {payload['stage_id']}")
+    console.print(f"Overall result: {payload['result']}")
+    table = Table(title="Checks")
+    table.add_column("Check")
+    table.add_column("Status")
+    table.add_column("Scope")
+    table.add_column("Detail")
+    colors = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}
+    checks = payload["checks"]
+    assert isinstance(checks, list)
+    for check in checks:
+        assert isinstance(check, dict)
+        status = str(check["status"])
+        table.add_row(
+            str(check["name"]),
+            f"[{colors[status]}]{status}[/]",
+            "mandatory" if check["mandatory"] else "advisory",
+            str(check["detail"]),
+        )
+    console.print(table)
+    console.print("Mandatory failures cause FAIL and a non-zero exit; advisory WARN checks do not.")
+
+
+@stage_app.command("validate")
+def stage_validate(
+    stage_id: str = typer.Argument(..., help="Stored CXO stage ID"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Audit one stored stage without migrations, evidence changes, or Codex access."""
+    root = _resolve_root(path)
+    payload = validate_stage(ProjectPaths(root).db_path, stage_id, root.name)
+    if payload is None:
+        raise typer.BadParameter(f"No stored stage found for this project: {stage_id}")
+    if json_output:
+        typer.echo(json.dumps({"project_root": str(root), **payload}, indent=2))
+    else:
+        _render_stage_validation_text(payload)
+    if payload["result"] == "FAIL":
+        raise typer.Exit(code=1)
 
 
 @stage_app.command("compare")

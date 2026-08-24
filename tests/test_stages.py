@@ -518,3 +518,119 @@ def test_stage_compare_reports_missing_stages_scopes_project_and_does_not_mutate
     assert "right stage FOREIGN" in missing_right.output
     with sqlite3.connect(paths.db_path) as connection:
         assert list(connection.iterdump()) == before
+
+
+def test_stage_validate_reports_pass_warn_fail_json_and_preserves_evidence(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    sha = "a" * 40
+    import_baseline(
+        paths.db_path,
+        record(
+            "VALID",
+            tmp_path.name,
+            status="PASS",
+            start_commit=sha,
+            end_commit=sha,
+            changed_files_count=1,
+            changed_files=["src/cxo/cli.py"],
+            verification=VerificationRecord(tests="pytest", quality_gates=["ruff"]),
+            execution=ExecutionRecord(model="gpt-5", reasoning="high", retries=0),
+            usage=UsageRecord(input_tokens=1, cached_input_tokens=1, output_tokens=1, credits=0.1),
+        ),
+    )
+    import_baseline(paths.db_path, record("UNKNOWN", tmp_path.name, status="UNKNOWN"))
+    import_baseline(paths.db_path, record("FOREIGN", "other-project"))
+    with sqlite3.connect(paths.db_path) as connection:
+        before = list(connection.iterdump())
+
+    text = runner.invoke(app, ["stage", "validate", "VALID", "--project", str(tmp_path)])
+    machine = runner.invoke(
+        app, ["stage", "validate", "VALID", "--project", str(tmp_path), "--json"]
+    )
+    unknown = runner.invoke(app, ["stage", "validate", "UNKNOWN", "--project", str(tmp_path)])
+    foreign = runner.invoke(app, ["stage", "validate", "FOREIGN", "--project", str(tmp_path)])
+
+    assert text.exit_code == 0 and "Overall result: PASS" in text.output
+    payload = json.loads(machine.output)
+    assert machine.exit_code == 0 and payload["result"] == "PASS"
+    assert {check["name"]: check["status"] for check in payload["checks"]}[
+        "imported telemetry"
+    ] == "PASS"
+    assert unknown.exit_code == 0 and "Overall result: WARN" in unknown.output
+    assert foreign.exit_code != 0 and "No stored stage found for this project" in foreign.output
+    with sqlite3.connect(paths.db_path) as connection:
+        assert list(connection.iterdump()) == before
+
+
+def test_stage_validate_uses_telemetry_fallback_and_rejects_bad_evidence(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(paths.db_path, record("FALLBACK", tmp_path.name, status="PASS"))
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "FALLBACK",
+        RunTelemetry(
+            source_path="run.jsonl",
+            status="SUCCESS",
+            event_count=1,
+            model_effort_transitions=[("telemetry-model", "medium")],
+            usage=UsageRecord(input_tokens=12, cached_input_tokens=3, output_tokens=5),
+        ),
+    )
+    fallback = runner.invoke(
+        app, ["stage", "validate", "FALLBACK", "--project", str(tmp_path), "--json"]
+    )
+    fallback_payload = json.loads(fallback.output)
+    assert fallback.exit_code == 0
+    assert fallback_payload["stage"]["execution"]["model"] == "telemetry-model"
+    assert fallback_payload["stage"]["usage"]["input_tokens"] == 12
+
+    with sqlite3.connect(paths.db_path) as connection:
+        connection.execute("UPDATE stages SET status='BROKEN' WHERE external_stage_id='FALLBACK'")
+    result = runner.invoke(
+        app, ["stage", "validate", "FALLBACK", "--project", str(tmp_path), "--json"]
+    )
+
+    assert result.exit_code != 0
+    payload = json.loads(result.output)
+    assert payload["result"] == "FAIL"
+    assert payload["stage"]["execution"]["model"] == "telemetry-model"
+
+
+def test_stage_validate_keeps_explicit_values_and_fails_duplicate_files(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(
+        paths.db_path,
+        record(
+            "AUTHORITATIVE",
+            tmp_path.name,
+            status="PASS",
+            execution=ExecutionRecord(model="stored-model"),
+            usage=UsageRecord(input_tokens=1),
+        ),
+    )
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "AUTHORITATIVE",
+        RunTelemetry(
+            source_path="run.jsonl",
+            event_count=1,
+            model_effort_transitions=[("telemetry-model", "low")],
+            usage=UsageRecord(input_tokens=99),
+        ),
+    )
+    authoritative = runner.invoke(
+        app, ["stage", "validate", "AUTHORITATIVE", "--project", str(tmp_path), "--json"]
+    )
+    assert json.loads(authoritative.output)["stage"]["execution"]["model"] == "stored-model"
+    assert json.loads(authoritative.output)["stage"]["usage"]["input_tokens"] == 1
+
+    import_baseline(
+        paths.db_path,
+        record(
+            "DUPLICATE", tmp_path.name, changed_files_count=1, changed_files=["same.py", "same.py"]
+        ),
+    )
+    duplicate = runner.invoke(app, ["stage", "validate", "DUPLICATE", "--project", str(tmp_path)])
+    assert duplicate.exit_code != 0 and "changed files" in duplicate.output

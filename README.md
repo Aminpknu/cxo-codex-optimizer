@@ -53,6 +53,8 @@ cxo stages --status PASS --limit 10
 cxo stages --json
 cxo stage show M5
 cxo stage show M5 --json
+cxo stage validate M5
+cxo stage validate M5 --json
 cxo stage compare M4 M5
 cxo stage compare M4 M5 --json
 cxo handoff
@@ -108,6 +110,14 @@ Codex or changes the database.
 accounting to compare stored evidence, execution settings, imported telemetry, changed files,
 and known right-minus-left token deltas. It is project-scoped and read-only; missing values stay
 `unknown` in text and `null` in JSON.
+
+`cxo stage validate <STAGE_ID>` is a project-scoped, read-only consistency audit. It reports
+individual PASS/WARN/FAIL checks in text or JSON. Stored status, Git SHA shape, changed-file
+determinism, and telemetry structure are mandatory; missing optional verification or execution
+evidence is advisory and remains unknown. No imported telemetry is valid when the authoritative
+stage record is complete. Any FAIL exits non-zero; PASS and WARN
+exit zero. Explicit stage values remain authoritative over imported telemetry, and credits are
+never derived from tokens.
 
 `cxo doctor` is a deterministic, read-only local health check. It verifies Python, the CXO
 package, Git state, private `.cxo` state, the SQLite database, and safe Codex CLI/App Server
