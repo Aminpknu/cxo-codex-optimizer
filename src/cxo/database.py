@@ -135,6 +135,30 @@ CREATE TABLE IF NOT EXISTS telemetry_runs (
     FOREIGN KEY(stage_id) REFERENCES stages(stage_id) ON DELETE CASCADE,
     UNIQUE(stage_id, source_path)
 );
+
+CREATE TABLE IF NOT EXISTS local_runs (
+    local_run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    run_key TEXT NOT NULL UNIQUE,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    route_tier TEXT NOT NULL,
+    route_confidence TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    result_status TEXT NOT NULL,
+    latency_seconds REAL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    load_duration_ns INTEGER,
+    prompt_eval_duration_ns INTEGER,
+    eval_duration_ns INTEGER,
+    error_category TEXT,
+    external_call_occurred INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS local_runs_project_created_idx
+ON local_runs(project_id, local_run_id DESC);
 """
 
 
@@ -329,6 +353,45 @@ def initialize_database(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with connect(db_path):
         pass
+
+
+def insert_local_run(db_path: Path, project: str, record: dict[str, object]) -> None:
+    """Persist metadata-only local execution telemetry; prompt and response are excluded."""
+    with connect(db_path) as conn:
+        project_id = _get_or_create_project(conn, project)
+        conn.execute(
+            """INSERT OR IGNORE INTO local_runs(
+                project_id, run_key, provider, model, route_tier, route_confidence,
+                prompt_hash, result_status, latency_seconds, input_tokens, output_tokens,
+                load_duration_ns, prompt_eval_duration_ns, eval_duration_ns, error_category,
+                external_call_occurred
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (project_id, *(
+                record.get(key)
+                for key in (
+                    "run_id", "provider", "model", "route_tier", "route_confidence",
+                    "prompt_hash", "result_status", "latency_seconds", "input_tokens",
+                    "output_tokens", "load_duration_ns", "prompt_eval_duration_ns",
+                    "eval_duration_ns", "error_category", "external_call_occurred",
+                )
+            )),
+        )
+
+
+def get_local_runs(db_path: Path, project: str, limit: int) -> list[dict[str, object]]:
+    if not db_path.exists():
+        return []
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT run_key, provider, model, route_tier, route_confidence, prompt_hash,
+                      result_status, latency_seconds, input_tokens, output_tokens,
+                      load_duration_ns, prompt_eval_duration_ns, eval_duration_ns,
+                      error_category, external_call_occurred, local_runs.created_at
+               FROM local_runs JOIN projects USING(project_id)
+               WHERE projects.name = ? ORDER BY local_run_id DESC LIMIT ?""",
+            (project, limit),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def _get_or_create_project(conn: sqlite3.Connection, name: str) -> int:

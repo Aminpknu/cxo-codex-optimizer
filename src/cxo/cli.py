@@ -16,6 +16,7 @@ from cxo.config import ProjectPaths, default_config_text
 from cxo.database import (
     compare_stage_details,
     counts,
+    get_local_runs,
     get_procedures,
     get_stage_baseline,
     get_stage_baselines,
@@ -24,6 +25,7 @@ from cxo.database import (
     import_baseline,
     import_run_telemetry,
     initialize_database,
+    insert_local_run,
 )
 from cxo.desktop_telemetry import (
     DesktopThread,
@@ -40,7 +42,9 @@ from cxo.doctor import acquire_doctor_checks, doctor_ok
 from cxo.exec_telemetry import TelemetryParseError, parse_exec_jsonl
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
+from cxo.local_execution import refusal, run_local, selected_ollama
 from cxo.models import RunTelemetry, StageBaseline, StageStatus
+from cxo.ollama_adapter import OllamaAdapter, OllamaError
 from cxo.preflight import (
     DEFAULT_CONTEXT_BUDGET_CHARS,
     rank_procedures,
@@ -49,8 +53,8 @@ from cxo.preflight import (
     validate_context_budget,
     write_preflight,
 )
-from cxo.providers import default_provider_config_text, load_registry
-from cxo.routing import route_payload
+from cxo.providers import ProviderConfig, ProviderModel, default_provider_config_text, load_registry
+from cxo.routing import analyze_task, recommend, route_payload
 from cxo.stage_validation import validate_stage
 from cxo.telemetry import (
     AccountTelemetry,
@@ -66,10 +70,12 @@ baseline_app = typer.Typer(help="Phase-0 baseline commands")
 capture_app = typer.Typer(help="Capture fresh staged Codex work")
 telemetry_app = typer.Typer(help="Import and view measured Codex exec telemetry")
 stage_app = typer.Typer(help="Inspect one stored CXO stage")
+local_app = typer.Typer(help="Explicit, local-only non-coding Ollama execution")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(capture_app, name="capture")
 app.add_typer(telemetry_app, name="telemetry")
 app.add_typer(stage_app, name="stage")
+app.add_typer(local_app, name="local")
 console = Console()
 
 
@@ -928,6 +934,172 @@ def providers(
     for model in models:
         table.add_row(model.tier, f"{model.provider_id}/{model.model_id}", "yes" if model.enabled else "no", "local" if model.local else "cloud", "yes" if model.coding_capable else "no", model.privacy)
     console.print(table)
+
+
+def _local_status_payload(root: Path) -> dict[str, object]:
+    paths = ProjectPaths(root)
+    models, source, config_error = load_registry(paths.providers_path)
+    provider = selected_ollama(models)
+    payload: dict[str, object] = {
+        "project": root.name, "provider": "ollama", "provider_config_source": source,
+        "provider_config_error": config_error, "configured": provider is not None,
+        "execution_enabled": provider is not None, "external_call_occurred": False,
+        "endpoint": provider.endpoint if provider else None,
+        "model": provider.model_id if provider else None, "model_available": None,
+        "reachable": False, "provider_type": "local-ollama", "error_category": None,
+        "advice": "Run `cxo local configure --model qwen3:1.7b` to explicitly configure local Ollama."
+        if provider is None else None,
+    }
+    if provider is None:
+        return payload
+    try:
+        status = OllamaAdapter(provider.endpoint or "").status(provider.model_id)
+    except OllamaError as exc:
+        payload.update(error_category=exc.category, advice=str(exc))
+        return payload
+    payload.update(reachable=status.reachable, model_available=status.model_available,
+                   error_category=status.error_category)
+    if status.error:
+        payload["advice"] = f"{status.error} Start Ollama locally, then retry."
+    elif not status.model_available:
+        payload["advice"] = f"Model `{provider.model_id}` is not installed locally; run `ollama pull {provider.model_id}`."
+    else:
+        payload["advice"] = "Local-only execution is available for safe cheap-local tasks."
+    return payload
+
+
+@local_app.command("configure")
+def local_configure(
+    model: str = typer.Option("qwen3:1.7b", "--model", help="Installed Ollama model name"),
+    endpoint: str = typer.Option("http://127.0.0.1:11434", "--endpoint", help="Loopback Ollama HTTP endpoint"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+) -> None:
+    """Explicitly configure metadata-only, local Ollama execution."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    try:
+        OllamaAdapter(endpoint)  # Validate before any config mutation.
+    except OllamaError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--endpoint") from exc
+    paths.cxo_dir.mkdir(parents=True, exist_ok=True)
+    existing: list[ProviderModel] = []
+    if paths.providers_path.exists():
+        existing, _, error = load_registry(paths.providers_path)
+        if error:
+            raise typer.BadParameter("Provider configuration is invalid; repair it before configuring.")
+        existing = [item for item in existing if item.provider_id not in {"builtin", "placeholder", "codex", "ollama"}]
+    configured = ProviderModel(provider_id="ollama", model_id=model, tier="cheap-local", enabled=True,
+                               local=True, coding_capable=False, privacy="local", endpoint=endpoint)
+    paths.providers_path.write_text(ProviderConfig(models=[configured, *existing]).model_dump_json(indent=2) + "\n", encoding="utf-8")
+    console.print(f"Configured local-only Ollama: {model} at {endpoint}")
+
+
+@local_app.command("status")
+def local_status(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Check configured local Ollama availability without generating text."""
+    payload = _local_status_payload(_resolve_root(path))
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print("CXO Local Ollama status (no generation; external/cloud call: no)")
+    for label, key in (("Configured", "configured"), ("Endpoint", "endpoint"), ("Model", "model"),
+                       ("Reachable", "reachable"), ("Model available", "model_available"),
+                       ("Execution enabled", "execution_enabled")):
+        console.print(f"{label}: {payload[key]}")
+    console.print(f"Advice: {payload['advice']}")
+
+
+def _local_run_payload(root: Path, prompt: str) -> dict[str, object]:
+    paths = ProjectPaths(root)
+    records = get_stage_baselines(paths.db_path, root.name) if paths.db_path.exists() else []
+    state = collect_git_state(root)
+    models, source, config_error = load_registry(paths.providers_path)
+    route = route_payload(prompt, records, state, source, config_error)
+    signals = analyze_task(prompt, records)
+    decision = recommend(signals)
+    result: dict[str, object] = {"route": route, "provider": None, "model": None,
+                                 "local_only": True, "external_call_occurred": False,
+                                 "ollama_called": False, "response": None, "latency_seconds": None,
+                                 "input_tokens": None, "output_tokens": None, "result_status": "FAIL"}
+    reason = refusal(decision, signals)
+    if reason:
+        result.update(error_category="policy_refusal", escalation_advice=reason)
+        if decision.tier == "deterministic":
+            result["deterministic_procedure"] = signals.deterministic_procedure
+        return result
+    provider = selected_ollama(models)
+    if provider is None:
+        result.update(error_category="not_configured", escalation_advice="Configure local Ollama explicitly with `cxo local configure`.")
+        return result
+    status = _local_status_payload(root)
+    if not status["reachable"] or not status["model_available"]:
+        result.update(provider="ollama", model=provider.model_id, error_category=status["error_category"] or "model_missing",
+                      escalation_advice=status["advice"])
+        return result
+    raw = run_local(OllamaAdapter(provider.endpoint or ""), provider, prompt, decision)
+    result.update(raw, ollama_called=True, provider="ollama", model=provider.model_id)
+    result["escalation_advice"] = ("Review this local response manually or escalate to Codex."
+                                   if raw["result_status"] == "REVIEW" else
+                                   "Retry after resolving the local Ollama error; CXO will not fall back to cloud or Codex."
+                                   if raw["result_status"] == "FAIL" else None)
+    if paths.db_path.exists():
+        insert_local_run(paths.db_path, root.name, {key: value for key, value in raw.items() if key != "response"})
+    return result
+
+
+@local_app.command("run")
+def local_run(
+    prompt_file: Path = typer.Argument(..., help="UTF-8 file containing a safe non-coding task"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Explicitly run one policy-approved cheap-local task through loopback Ollama."""
+    prompt = _read_route_prompt(prompt_file)
+    try:
+        payload = _local_run_payload(_resolve_root(path), prompt)
+    except GitError as exc:
+        raise typer.BadParameter(f"Unable to inspect Git state: {exc}") from exc
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    route_data = payload["route"]
+    assert isinstance(route_data, dict)
+    recommendation = route_data["recommendation"]
+    assert isinstance(recommendation, dict)
+    console.print(f"Route recommendation: {recommendation['tier']}")
+    console.print(f"Provider/model: {payload['provider'] or 'none'}/{payload['model'] or 'none'}")
+    console.print("Local-only execution: yes; external/cloud call: no")
+    console.print(f"Local result status: {payload['result_status']}")
+    if payload["response"]:
+        console.print("Response:")
+        console.print(payload["response"])
+    console.print(f"Latency: {payload['latency_seconds'] if payload['latency_seconds'] is not None else 'unknown'} seconds")
+    console.print(f"LOCAL MODEL TOKENS: prompt={payload['input_tokens'] or 'unknown'}, output={payload['output_tokens'] or 'unknown'}")
+    if payload.get("escalation_advice"):
+        console.print(f"Next safe action: {payload['escalation_advice']}")
+
+
+@local_app.command("history")
+def local_history(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    limit: int = typer.Option(20, "--limit", min=1, max=1000),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Show project-scoped metadata-only local execution telemetry."""
+    root = _resolve_root(path)
+    rows = get_local_runs(ProjectPaths(root).db_path, root.name, limit)
+    payload = {"project": root.name, "runs": rows, "external_call_occurred": False,
+               "token_label": "LOCAL MODEL TOKENS"}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print("CXO Local history (metadata only; LOCAL MODEL TOKENS are not Codex credits)")
+    for row in rows:
+        console.print(f"{row['created_at']} {row['result_status']} {row['provider']}/{row['model']} "
+                      f"prompt={row['input_tokens'] or 'unknown'} output={row['output_tokens'] or 'unknown'}")
 
 
 @app.command()

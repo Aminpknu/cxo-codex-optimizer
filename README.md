@@ -14,7 +14,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 
 ## Current status
 
-**P5A advisory routing foundation.** The repository currently provides:
+**P5B explicit local Ollama execution.** The repository currently provides:
 
 - local `.cxo/` project initialization
 - SQLite schema for projects, stages, runs, usage, decisions, failures, files, and procedures
@@ -63,6 +63,10 @@ cxo providers
 cxo providers --json
 cxo route next-task.md
 cxo route next-task.md --json
+cxo local configure --model qwen3:1.7b
+cxo local status --json
+cxo local run next-task.md
+cxo local history --limit 20
 
 # Fresh stage capture
 cxo capture begin M5 --objective "Implement the next verified stage"
@@ -158,6 +162,31 @@ Exact monetary cost and weekly Codex-credit use remain unknown unless explicitly
 does not infer credits from tokens and does not claim routing or token savings equal credit savings.
 
 ## Architecture direction
+
+## Local Ollama execution (P5B)
+
+`cxo local` is an explicit, loopback-only, non-coding path for tasks P5A routes to
+`cheap-local`. Configure it once with an installed local model (the default example is
+`qwen3:1.7b`):
+
+```bash
+cxo local configure --model qwen3:1.7b
+cxo local status
+cxo local run short-summary.md
+cxo local history --json
+```
+
+P5B sends the prompt only to the configured local HTTP Ollama endpoint (default
+`http://127.0.0.1:11434`) and rejects non-loopback endpoints. It never edits files, runs
+commands/tests, supplies repository files, uses tools, or automatically falls back to cloud or
+Codex. Deterministic requests return their exact CXO procedure instead, and coding, risky, or
+ambiguous tasks are refused with escalation advice.
+
+Each generation has a deterministic result status: `ACCEPT` passed the local safety/shape checks;
+`REVIEW` preserves the answer but requires manual review; `FAIL` means no acceptable result was
+produced. Local telemetry is metadata-only: it stores a prompt SHA-256 and timing/token fields,
+never raw prompt or response. **LOCAL MODEL TOKENS are not Codex tokens or Codex credits** and are
+never mixed into usage or weekly-credit reporting.
 
 CXO follows an escalation hierarchy:
 

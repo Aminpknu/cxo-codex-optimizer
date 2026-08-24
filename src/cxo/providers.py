@@ -28,6 +28,7 @@ class ProviderModel(BaseModel):
     input_cost_per_million: float | None = Field(default=None, ge=0)
     output_cost_per_million: float | None = Field(default=None, ge=0)
     privacy: str
+    endpoint: str | None = None
     notes: str | None = None
 
 
