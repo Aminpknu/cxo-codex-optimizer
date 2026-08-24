@@ -212,6 +212,87 @@ class StageDetail:
         }
 
 
+def _unique_paths(paths: list[str]) -> list[str]:
+    """Return file paths once, retaining their first stored order."""
+    return list(dict.fromkeys(paths))
+
+
+def compare_stage_details(left: StageDetail, right: StageDetail) -> dict[str, object]:
+    """Build a deterministic comparison from the established detailed-stage views.
+
+    ``StageDetail`` has already applied the conservative imported-telemetry fallback,
+    so this function only compares resolved values and never estimates missing data.
+    """
+    left_payload = left.to_dict()
+    right_payload = right.to_dict()
+    left_execution = cast(dict[str, object], left_payload["execution"])
+    right_execution = cast(dict[str, object], right_payload["execution"])
+    left_usage = cast(dict[str, object], left_payload["usage"])
+    right_usage = cast(dict[str, object], right_payload["usage"])
+    left_verification = cast(dict[str, object], left_payload["verification"])
+    right_verification = cast(dict[str, object], right_payload["verification"])
+
+    def relationship(left_value: object, right_value: object) -> str:
+        if left_value is None or right_value is None:
+            return "unknown"
+        return "same" if left_value == right_value else "different"
+
+    left_files = _unique_paths(cast(list[str], left_payload["changed_files"]))
+    right_files = _unique_paths(cast(list[str], right_payload["changed_files"]))
+    right_file_set = set(right_files)
+    left_file_set = set(left_files)
+    token_fields = (
+        "input_tokens",
+        "cached_input_tokens",
+        "reasoning_output_tokens",
+        "output_tokens",
+    )
+    token_deltas = {
+        field: (
+            cast(int, right_usage[field]) - cast(int, left_usage[field])
+            if isinstance(left_usage[field], int) and isinstance(right_usage[field], int)
+            else None
+        )
+        for field in token_fields
+    }
+    return {
+        "left": left_payload,
+        "right": right_payload,
+        "comparison": {
+            "status": {
+                "relationship": relationship(left_payload["status"], right_payload["status"]),
+                "left": left_payload["status"],
+                "right": right_payload["status"],
+            },
+            "model": {
+                "relationship": relationship(left_execution["model"], right_execution["model"]),
+                "left": left_execution["model"],
+                "right": right_execution["model"],
+            },
+            "reasoning": {
+                "relationship": relationship(
+                    left_execution["reasoning"], right_execution["reasoning"]
+                ),
+                "left": left_execution["reasoning"],
+                "right": right_execution["reasoning"],
+            },
+            "tests": {
+                "relationship": relationship(
+                    left_verification["tests"], right_verification["tests"]
+                ),
+                "left": left_verification["tests"],
+                "right": right_verification["tests"],
+            },
+            "changed_files": {
+                "overlap": [path for path in left_files if path in right_file_set],
+                "left_only": [path for path in left_files if path not in right_file_set],
+                "right_only": [path for path in right_files if path not in left_file_set],
+            },
+            "token_deltas": token_deltas,
+        },
+    }
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row

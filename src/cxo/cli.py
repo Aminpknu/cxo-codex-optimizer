@@ -14,6 +14,7 @@ from cxo.app_server import AppServerClient, AppServerError
 from cxo.capture import begin_capture, finish_capture, safe_stage_name
 from cxo.config import ProjectPaths, default_config_text
 from cxo.database import (
+    compare_stage_details,
     counts,
     get_procedures,
     get_stage_baseline,
@@ -259,6 +260,90 @@ def _render_stage_detail_text(payload: dict[str, object]) -> None:
     console.print(f"Stage provenance/source note: {_unknown(payload['source_note'])}")
 
 
+def _comparison_value(summary: dict[str, object]) -> str:
+    """Format a same/different/unknown comparison fact for terminal output."""
+    relation = str(summary["relationship"])
+    left = _unknown(summary["left"])
+    right = _unknown(summary["right"])
+    return f"{relation} ({left} -> {right})"
+
+
+def _render_compared_stage_text(label: str, payload: dict[str, object]) -> None:
+    """Render comparison-stage evidence without another database read."""
+    verification = payload["verification"]
+    execution = payload["execution"]
+    usage = payload["usage"]
+    changed_files = payload["changed_files"]
+    assert isinstance(verification, dict)
+    assert isinstance(execution, dict)
+    assert isinstance(usage, dict)
+    assert isinstance(changed_files, list)
+    console.print(f"{label} stage: {payload['stage_id']} ({_unknown(payload['status'])})")
+    console.print(f"  Objective: {_unknown(payload['objective'])}")
+    console.print(
+        f"  Commits: {_unknown(payload['start_commit'])} -> {_unknown(payload['end_commit'])}"
+    )
+    console.print(f"  Changed files: {_detail_items([str(item) for item in changed_files])}")
+    console.print(f"  Verification/tests: {_unknown(verification['tests'])}")
+    console.print(
+        f"  Execution: model={_unknown(execution['model'])}; "
+        f"reasoning={_unknown(execution['reasoning'])}; retries={_unknown(execution['retries'])}"
+    )
+    console.print(
+        f"  Tokens: input={_unknown(usage['input_tokens'])}; "
+        f"cached input={_unknown(usage['cached_input_tokens'])}; "
+        f"reasoning output={_unknown(usage['reasoning_output_tokens'])}; "
+        f"output={_unknown(usage['output_tokens'])}; credits={_unknown(usage['credits'])}"
+    )
+    console.print(
+        "  Measured/imported telemetry: "
+        f"{'yes' if bool(payload['measured_telemetry']) else 'no'}"
+    )
+
+
+def _render_stage_comparison_text(payload: dict[str, object]) -> None:
+    """Render one already-acquired comparison payload."""
+    left = payload["left"]
+    right = payload["right"]
+    comparison = payload["comparison"]
+    assert isinstance(left, dict)
+    assert isinstance(right, dict)
+    assert isinstance(comparison, dict)
+    console.print(f"CXO Stage Comparison: {left['stage_id']} vs {right['stage_id']}")
+    for label, key in (
+        ("Status", "status"),
+        ("Model", "model"),
+        ("Reasoning", "reasoning"),
+        ("Tests", "tests"),
+    ):
+        summary = comparison[key]
+        assert isinstance(summary, dict)
+        console.print(f"{label}: {_comparison_value(summary)}")
+    files = comparison["changed_files"]
+    deltas = comparison["token_deltas"]
+    assert isinstance(files, dict)
+    assert isinstance(deltas, dict)
+    console.print(
+        f"Changed-file overlap: {_detail_items([str(item) for item in files['overlap']])}"
+    )
+    console.print(
+        f"Files only in left: {_detail_items([str(item) for item in files['left_only']])}"
+    )
+    console.print(
+        f"Files only in right: {_detail_items([str(item) for item in files['right_only']])}"
+    )
+    console.print("Token deltas (right minus left):")
+    for label, key in (
+        ("Input", "input_tokens"),
+        ("Cached input", "cached_input_tokens"),
+        ("Reasoning output", "reasoning_output_tokens"),
+        ("Output", "output_tokens"),
+    ):
+        console.print(f"  {label}: {_unknown(deltas[key])}")
+    _render_compared_stage_text("Left", left)
+    _render_compared_stage_text("Right", right)
+
+
 @stage_app.command("show")
 def stage_show(
     stage_id: str = typer.Argument(..., help="Stored CXO stage ID"),
@@ -275,6 +360,40 @@ def stage_show(
         typer.echo(json.dumps({"project_root": str(root), "stage": payload}, indent=2))
         return
     _render_stage_detail_text(payload)
+
+
+@stage_app.command("compare")
+def stage_compare(
+    left_stage_id: str = typer.Argument(..., help="Left stored CXO stage ID"),
+    right_stage_id: str = typer.Argument(..., help="Right stored CXO stage ID"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Compare two stored stages without changing evidence or contacting Codex."""
+    root = _resolve_root(path)
+    db_path = ProjectPaths(root).db_path
+    left = get_stage_detail(db_path, left_stage_id, root.name)
+    right = get_stage_detail(db_path, right_stage_id, root.name)
+    missing = [
+        f"{label} stage {stage_id}"
+        for label, stage_id, detail in (
+            ("left", left_stage_id, left),
+            ("right", right_stage_id, right),
+        )
+        if detail is None
+    ]
+    if missing:
+        raise typer.BadParameter(
+            "No stored stage found for this project: " + "; ".join(missing)
+        )
+    assert left is not None
+    assert right is not None
+    comparison = compare_stage_details(left, right)
+    payload = {"project_root": str(root), **comparison}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    _render_stage_comparison_text(comparison)
 
 
 @app.command()

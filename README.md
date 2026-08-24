@@ -24,6 +24,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 - `cxo usage` read-only account telemetry via the local Codex App Server
 - `cxo stages` read-only, project-scoped stage history
 - `cxo stage show <STAGE_ID>` read-only detailed stage inspection
+- `cxo stage compare <LEFT_STAGE_ID> <RIGHT_STAGE_ID>` read-only stage comparison
 - compact, budgeted deterministic `cxo preflight` generation from stored stage evidence
 - fresh-stage `cxo capture begin` / `cxo capture finish` workflow
 - conservative parsing of explicitly headed Codex report evidence
@@ -52,6 +53,8 @@ cxo stages --status PASS --limit 10
 cxo stages --json
 cxo stage show M5
 cxo stage show M5 --json
+cxo stage compare M4 M5
+cxo stage compare M4 M5 --json
 cxo handoff
 cxo preflight next-task.md --top-k 3 --context-budget-chars 3500
 
@@ -100,6 +103,11 @@ then their SQLite stage ID.
 stored evidence, execution settings, token accounting, and concise imported-telemetry
 provenance. Missing values remain `unknown` in text and `null` in JSON; it never contacts
 Codex or changes the database.
+
+`cxo stage compare <LEFT_STAGE_ID> <RIGHT_STAGE_ID>` uses the same conservative stage-detail
+accounting to compare stored evidence, execution settings, imported telemetry, changed files,
+and known right-minus-left token deltas. It is project-scoped and read-only; missing values stay
+`unknown` in text and `null` in JSON.
 
 `cxo doctor` is a deterministic, read-only local health check. It verifies Python, the CXO
 package, Git state, private `.cxo` state, the SQLite database, and safe Codex CLI/App Server

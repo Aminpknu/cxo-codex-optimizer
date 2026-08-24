@@ -367,3 +367,154 @@ def test_stage_show_preserves_unknowns_and_is_project_scoped_and_read_only(tmp_p
     assert missing.exit_code != 0 and "No stored stage found for this project" in missing.output
     with sqlite3.connect(paths.db_path) as connection:
         assert list(connection.iterdump()) == before
+
+
+def test_stage_compare_reports_evidence_deltas_and_matches_json(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(
+        paths.db_path,
+        record(
+            "LEFT",
+            tmp_path.name,
+            status="PASS",
+            start_commit="left-start",
+            end_commit="left-end",
+            changed_files=["shared.py", "left.py", "shared.py"],
+            verification=VerificationRecord(tests="pytest -q"),
+            execution=ExecutionRecord(model="gpt-5", reasoning="high", retries=1),
+            usage=UsageRecord(
+                input_tokens=10,
+                cached_input_tokens=2,
+                reasoning_output_tokens=3,
+                output_tokens=4,
+                credits=0.5,
+            ),
+        ),
+    )
+    import_baseline(
+        paths.db_path,
+        record(
+            "RIGHT",
+            tmp_path.name,
+            status="FAIL",
+            start_commit="right-start",
+            end_commit="right-end",
+            changed_files=["right.py", "shared.py", "right.py"],
+            verification=VerificationRecord(tests="ruff check ."),
+            execution=ExecutionRecord(model="gpt-5", reasoning="medium", retries=2),
+            usage=UsageRecord(
+                input_tokens=15,
+                cached_input_tokens=1,
+                reasoning_output_tokens=8,
+                output_tokens=10,
+                credits=0.7,
+            ),
+        ),
+    )
+
+    text = runner.invoke(app, ["stage", "compare", "LEFT", "RIGHT", "--project", str(tmp_path)])
+    machine = runner.invoke(
+        app, ["stage", "compare", "LEFT", "RIGHT", "--project", str(tmp_path), "--json"]
+    )
+
+    assert text.exit_code == 0, text.output
+    assert machine.exit_code == 0, machine.output
+    payload = json.loads(machine.output)
+    comparison = payload["comparison"]
+    assert comparison["status"]["relationship"] == "different"
+    assert comparison["model"]["relationship"] == "same"
+    assert comparison["reasoning"]["relationship"] == "different"
+    assert comparison["tests"]["relationship"] == "different"
+    assert comparison["changed_files"] == {
+        "overlap": ["shared.py"],
+        "left_only": ["left.py"],
+        "right_only": ["right.py"],
+    }
+    assert comparison["token_deltas"] == {
+        "input_tokens": 5,
+        "cached_input_tokens": -1,
+        "reasoning_output_tokens": 5,
+        "output_tokens": 6,
+    }
+    for value in ("LEFT vs RIGHT", "right minus left", "shared.py", "left.py", "right.py"):
+        assert value in text.output
+
+
+def test_stage_compare_preserves_authoritative_values_and_unknowns(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(
+        paths.db_path,
+        record(
+            "LEFT",
+            tmp_path.name,
+            execution=ExecutionRecord(model="stored-model", reasoning="high"),
+            usage=UsageRecord(input_tokens=1),
+        ),
+    )
+    import_baseline(paths.db_path, record("RIGHT", tmp_path.name))
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "LEFT",
+        RunTelemetry(
+            source_path="left.jsonl",
+            event_count=1,
+            model_effort_transitions=[("telemetry-model", "low")],
+            usage=UsageRecord(input_tokens=99, output_tokens=4),
+        ),
+    )
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "RIGHT",
+        RunTelemetry(
+            source_path="right.jsonl",
+            event_count=1,
+            model_effort_transitions=[("telemetry-model", "low")],
+            usage=UsageRecord(input_tokens=3, output_tokens=7),
+        ),
+    )
+
+    result = runner.invoke(
+        app, ["stage", "compare", "LEFT", "RIGHT", "--project", str(tmp_path), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["left"]["execution"]["model"] == "stored-model"
+    assert payload["right"]["execution"] == {
+        "model": "telemetry-model",
+        "reasoning": "low",
+        "retries": None,
+    }
+    assert payload["comparison"]["model"]["relationship"] == "different"
+    assert payload["comparison"]["token_deltas"] == {
+        "input_tokens": 2,
+        "cached_input_tokens": None,
+        "reasoning_output_tokens": None,
+        "output_tokens": 3,
+    }
+
+
+def test_stage_compare_reports_missing_stages_scopes_project_and_does_not_mutate(
+    tmp_path: Path,
+) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(paths.db_path, record("LEFT", tmp_path.name))
+    import_baseline(paths.db_path, record("FOREIGN", "other-project"))
+    with sqlite3.connect(paths.db_path) as connection:
+        before = list(connection.iterdump())
+
+    missing_left = runner.invoke(
+        app, ["stage", "compare", "MISSING", "LEFT", "--project", str(tmp_path)]
+    )
+    missing_right = runner.invoke(
+        app, ["stage", "compare", "LEFT", "FOREIGN", "--project", str(tmp_path)]
+    )
+
+    assert missing_left.exit_code != 0
+    assert "left stage MISSING" in missing_left.output
+    assert missing_right.exit_code != 0
+    assert "right stage FOREIGN" in missing_right.output
+    with sqlite3.connect(paths.db_path) as connection:
+        assert list(connection.iterdump()) == before
