@@ -40,7 +40,14 @@ from cxo.exec_telemetry import TelemetryParseError, parse_exec_jsonl
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
 from cxo.models import RunTelemetry, StageBaseline, StageStatus
-from cxo.preflight import rank_procedures, rank_stages, render_preflight, write_preflight
+from cxo.preflight import (
+    DEFAULT_CONTEXT_BUDGET_CHARS,
+    rank_procedures,
+    rank_stages,
+    render_preflight,
+    validate_context_budget,
+    write_preflight,
+)
 from cxo.telemetry import (
     AccountTelemetry,
     format_reset_timestamp,
@@ -642,6 +649,11 @@ def preflight(
     prompt_file: Path = typer.Argument(..., help="UTF-8 file containing the next Codex task"),
     path: Path = typer.Option(Path("."), "--project", help="Project directory"),
     top_k: int = typer.Option(3, "--top-k", min=1, max=10, help="Maximum relevant stages"),
+    context_budget_chars: int = typer.Option(
+        DEFAULT_CONTEXT_BUDGET_CHARS,
+        "--context-budget-chars",
+        help="Maximum characters of historical context (task excluded)",
+    ),
 ) -> None:
     """Build a local deterministic context pack for the next Codex task."""
     if not prompt_file.exists():
@@ -651,6 +663,10 @@ def preflight(
     prompt = prompt_file.read_text(encoding="utf-8")
     if not prompt.strip():
         raise typer.BadParameter(f"Prompt file is empty: {prompt_file}")
+    try:
+        validate_context_budget(context_budget_chars)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--context-budget-chars") from exc
 
     root = _resolve_root(path)
     paths = ProjectPaths(root)
@@ -664,7 +680,9 @@ def preflight(
     records = get_stage_baselines(paths.db_path, root.name)
     selected_stages = rank_stages(prompt, records, top_k)
     selected_procedures = rank_procedures(prompt, get_procedures(paths.db_path, root.name))
-    rendered = render_preflight(prompt, git_state, selected_stages, selected_procedures)
+    rendered = render_preflight(
+        prompt, git_state, selected_stages, selected_procedures, context_budget_chars
+    )
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     destination = paths.preflights_dir / f"{safe_stage_name(prompt_file.stem)}-{timestamp}.md"
     suffix = 1

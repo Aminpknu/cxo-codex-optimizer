@@ -24,7 +24,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 - `cxo usage` read-only account telemetry via the local Codex App Server
 - `cxo stages` read-only, project-scoped stage history
 - `cxo stage show <STAGE_ID>` read-only detailed stage inspection
-- deterministic `cxo handoff` generation from stored stage evidence
+- compact, budgeted deterministic `cxo preflight` generation from stored stage evidence
 - fresh-stage `cxo capture begin` / `cxo capture finish` workflow
 - conservative parsing of explicitly headed Codex report evidence
 - Git checkpoint and changed-file capture
@@ -53,6 +53,7 @@ cxo stages --json
 cxo stage show M5
 cxo stage show M5 --json
 cxo handoff
+cxo preflight next-task.md --top-k 3 --context-budget-chars 3500
 
 # Fresh stage capture
 cxo capture begin M5 --objective "Implement the next verified stage"
@@ -106,6 +107,11 @@ capabilities without starting an agent or calling an external service. Use `cxo 
 for the same structured results. Python, package, repository, initialized database, Codex, and
 privacy checks are mandatory; a dirty working tree and a pending additive database migration are
 advisory warnings.
+
+`cxo preflight <prompt-file>` produces a compact paste-ready context pack using only
+project-scoped local evidence. `--top-k` remains a maximum number of relevant historical
+stages, not a quota. `--context-budget-chars` (default: 3500) caps historical context only;
+the verbatim user task is excluded from that budget and appears exactly once.
 
 ## Architecture direction
 

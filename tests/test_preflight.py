@@ -8,8 +8,9 @@ from typer.testing import CliRunner
 from cxo.cli import app
 from cxo.config import ProjectPaths
 from cxo.database import get_stage_baselines, import_baseline, initialize_database
+from cxo.git_state import GitState
 from cxo.models import StageBaseline
-from cxo.preflight import MIN_STAGE_RELEVANCE, rank_stages
+from cxo.preflight import MIN_STAGE_RELEVANCE, RankedStage, rank_stages, render_preflight
 
 runner = CliRunner()
 
@@ -34,9 +35,7 @@ def setup_cxo(path: Path) -> ProjectPaths:
     return paths
 
 
-def record(
-    stage_id: str, objective: str, project: str = "demo", **kwargs: object
-) -> StageBaseline:
+def record(stage_id: str, objective: str, project: str = "demo", **kwargs: object) -> StageBaseline:
     return StageBaseline(project=project, stage_id=stage_id, objective=objective, **kwargs)
 
 
@@ -121,15 +120,90 @@ def test_preflight_writes_compact_context_and_respects_top_k(tmp_path: Path) -> 
     latest = paths.preflights_dir / "latest.md"
     assert latest.exists()
     output = latest.read_text(encoding="utf-8")
-    assert original in output
+    assert output.count(original) == 1
     assert "Use transparent lexical overlap." in output
-    assert "Do not use embeddings." in output
-    assert "Procedure authoring remains future work." in output
+    assert "Do not use embeddings." not in output
+    assert "Procedure authoring remains future work." not in output
     assert "OLD" not in output
     assert "FOREIGN" not in output
-    assert "No relevant established procedures recorded." in output
+    assert "## Procedures" not in output
     assert "### P2 (PASS)" in output
     assert "### P1 (PASS)" not in output
+
+
+def test_distinctive_stage_history_concepts_outrank_generic_telemetry() -> None:
+    prompt = (
+        "`cxo stage show <STAGE_ID>` read-only detailed stage inspection imported telemetry "
+        "project isolation"
+    )
+    records = [
+        record("HISTORY_TELEMETRY", "Fix cxo stages to surface known imported telemetry"),
+        record("HISTORY_COMMAND", "Implement a read-only cxo stages project history command"),
+        record("GENERIC_ACCOUNT", "Implement a read-only account telemetry command"),
+        record("GENERIC_JSON", "Implement per-run JSON telemetry"),
+        record("GENERIC_DESKTOP", "Implement Desktop telemetry capture"),
+    ]
+    ranked = rank_stages(prompt, records, top_k=5)
+    ids = [item.record.stage_id for item in ranked]
+    assert "HISTORY_TELEMETRY" in ids
+    assert "HISTORY_COMMAND" in ids
+    assert "GENERIC_ACCOUNT" in ids
+    assert ids.index("HISTORY_TELEMETRY") < ids.index("GENERIC_ACCOUNT")
+    assert ids.index("HISTORY_COMMAND") < ids.index("GENERIC_ACCOUNT")
+    assert [item.record.stage_id for item in rank_stages(prompt, records, top_k=2)] == ids[:2]
+
+
+def test_render_enforces_history_budget_without_counting_verbatim_task() -> None:
+    prompt = r"Keep literal \\n and <STAGE_ID> exactly."
+    stages = rank_stages(
+        prompt,
+        [
+            record(
+                "B02",
+                "Keep literal stage identifiers exactly",
+                changed_files=["src/cxo/cli.py", "src/cxo/cli.py"],
+                decisions=[
+                    "Keep literal stage identifiers exactly",
+                    " keep literal stage identifiers exactly ",
+                ],
+            )
+        ],
+        top_k=3,
+    )
+    state = GitState(root="C:/demo", branch="main", commit="abc", dirty=False, changed_files=[])
+    output = render_preflight(prompt, state, stages, [], context_budget_chars=256)
+    assert output.count(prompt) == 1
+    assert "**Historical context:**" in output
+    assert "`src/cxo/cli.py`" in output
+    assert "## Open questions" not in output
+    budget_line = next(
+        line for line in output.splitlines() if line.startswith("**Historical context:**")
+    )
+    assert int(budget_line.split(":** ", 1)[1].split(" /", 1)[0]) <= 256
+    assert render_preflight(prompt, state, stages, [], context_budget_chars=256) == output
+
+
+def test_identical_historical_objective_does_not_duplicate_the_task() -> None:
+    prompt = "Implement exact task fidelity."
+    state = GitState(root="C:/demo", branch="main", commit="abc", dirty=False, changed_files=[])
+    output = render_preflight(
+        prompt,
+        state,
+        [RankedStage(record("S1", prompt), 1.0, ("exact",))],
+        [],
+    )
+    assert output.count(prompt) == 1
+
+
+def test_context_budget_validation_is_clear(tmp_path: Path) -> None:
+    setup_cxo(tmp_path)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Implement deterministic preflight", encoding="utf-8")
+    result = runner.invoke(
+        app, ["preflight", str(prompt), "--project", str(tmp_path), "--context-budget-chars", "-1"]
+    )
+    assert result.exit_code != 0
+    assert "context budget must be at least" in result.output
 
 
 def test_preflight_rejects_missing_and_empty_prompt_files(tmp_path: Path) -> None:
