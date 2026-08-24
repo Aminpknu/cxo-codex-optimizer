@@ -159,6 +159,59 @@ class StageSummary:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class StageDetail:
+    """A project-scoped detailed stage view for read-only CLI inspection."""
+
+    record: StageBaseline
+    model: str | None
+    reasoning: str | None
+    input_tokens: int | None
+    cached_input_tokens: int | None
+    output_tokens: int | None
+    reasoning_output_tokens: int | None
+    measured_telemetry: bool
+
+    def to_dict(self) -> dict[str, object]:
+        record = self.record
+        return {
+            "stage_id": record.stage_id,
+            "status": record.status,
+            "objective": record.objective,
+            "verification": record.verification.model_dump(mode="json"),
+            "start_commit": record.start_commit,
+            "end_commit": record.end_commit,
+            "changed_files_count": record.changed_files_count,
+            "changed_files": record.changed_files,
+            "decisions": record.decisions,
+            "failed_approaches": record.failed_approaches,
+            "open_questions": record.open_questions,
+            "execution": {
+                "model": self.model,
+                "reasoning": self.reasoning,
+                "retries": record.execution.retries,
+            },
+            "usage": {
+                "input_tokens": self.input_tokens,
+                "cached_input_tokens": self.cached_input_tokens,
+                "output_tokens": self.output_tokens,
+                "reasoning_output_tokens": self.reasoning_output_tokens,
+                "credits": record.usage.credits,
+            },
+            "measured_telemetry": self.measured_telemetry,
+            "imported_telemetry": [
+                {
+                    "source_path": run.source_path,
+                    "source": run.source,
+                    "status": run.status,
+                    "event_count": run.event_count,
+                }
+                for run in record.telemetry_runs
+            ],
+            "source_note": record.source_note,
+        }
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -419,19 +472,19 @@ def get_stage_summaries(
             end_commit=row["end_commit"],
             model=row["model"]
             if row["model"] is not None
-            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[0],
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 6)[0],
             reasoning=row["reasoning"]
             if row["reasoning"] is not None
-            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[1],
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 6)[1],
             input_tokens=row["input_tokens"]
             if row["input_tokens"] is not None
-            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[2],
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 6)[2],
             cached_input_tokens=row["cached_input_tokens"]
             if row["cached_input_tokens"] is not None
-            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[3],
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 6)[3],
             output_tokens=row["output_tokens"]
             if row["output_tokens"] is not None
-            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 5)[4],
+            else resolved_telemetry.get(int(row["stage_pk"]), (None,) * 6)[4],
             measured_telemetry=bool(row["measured_telemetry"]),
             capture_finished_at=row["capture_finished_at"],
         )
@@ -468,7 +521,7 @@ def _run_telemetry_from_row(row: sqlite3.Row) -> RunTelemetry:
 
 def _telemetry_summary(
     telemetry_runs: list[RunTelemetry],
-) -> tuple[str | None, str | None, int | None, int | None, int | None]:
+) -> tuple[str | None, str | None, int | None, int | None, int | None, int | None]:
     """Resolve only unambiguous telemetry values using persisted per-run accounting.
 
     Each telemetry record has already applied its source-specific deduplication before
@@ -477,7 +530,7 @@ def _telemetry_summary(
     when every run reports one unambiguous value for that dimension.
     """
     if not telemetry_runs:
-        return None, None, None, None, None
+        return None, None, None, None, None, None
 
     def agreed_transition_value(index: int) -> str | None:
         values: list[str] = []
@@ -505,6 +558,50 @@ def _telemetry_summary(
         total("input_tokens"),
         total("cached_input_tokens"),
         total("output_tokens"),
+        total("reasoning_output_tokens"),
+    )
+
+
+def get_stage_detail(db_path: Path, external_stage_id: str, project: str) -> StageDetail | None:
+    """Load one stage and resolve only missing fields through existing telemetry semantics."""
+    record = get_stage_baseline(db_path, external_stage_id, project)
+    if record is None:
+        return None
+    (
+        telemetry_model,
+        telemetry_reasoning,
+        telemetry_input,
+        telemetry_cached_input,
+        telemetry_output,
+        telemetry_reasoning_output,
+    ) = _telemetry_summary(record.telemetry_runs)
+    return StageDetail(
+        record=record,
+        model=record.execution.model if record.execution.model is not None else telemetry_model,
+        reasoning=(
+            record.execution.reasoning
+            if record.execution.reasoning is not None
+            else telemetry_reasoning
+        ),
+        input_tokens=(
+            record.usage.input_tokens if record.usage.input_tokens is not None else telemetry_input
+        ),
+        cached_input_tokens=(
+            record.usage.cached_input_tokens
+            if record.usage.cached_input_tokens is not None
+            else telemetry_cached_input
+        ),
+        output_tokens=(
+            record.usage.output_tokens
+            if record.usage.output_tokens is not None
+            else telemetry_output
+        ),
+        reasoning_output_tokens=(
+            record.usage.reasoning_output_tokens
+            if record.usage.reasoning_output_tokens is not None
+            else telemetry_reasoning_output
+        ),
+        measured_telemetry=bool(record.telemetry_runs),
     )
 
 

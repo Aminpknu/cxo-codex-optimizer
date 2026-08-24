@@ -18,6 +18,7 @@ from cxo.database import (
     get_procedures,
     get_stage_baseline,
     get_stage_baselines,
+    get_stage_detail,
     get_stage_summaries,
     import_baseline,
     import_run_telemetry,
@@ -53,9 +54,11 @@ app = typer.Typer(help="CXO — Codex eXecution Optimizer")
 baseline_app = typer.Typer(help="Phase-0 baseline commands")
 capture_app = typer.Typer(help="Capture fresh staged Codex work")
 telemetry_app = typer.Typer(help="Import and view measured Codex exec telemetry")
+stage_app = typer.Typer(help="Inspect one stored CXO stage")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(capture_app, name="capture")
 app.add_typer(telemetry_app, name="telemetry")
+app.add_typer(stage_app, name="stage")
 console = Console()
 
 
@@ -191,6 +194,80 @@ def _terminal_objective(objective: str, maximum: int = 72) -> str:
 
 def _unknown(value: object | None) -> str:
     return "unknown" if value is None else str(value)
+
+
+def _detail_items(items: list[str]) -> str:
+    return "; ".join(items) if items else "unknown"
+
+
+def _render_stage_detail_text(payload: dict[str, object]) -> None:
+    """Render the one acquired stage-detail payload without additional data access."""
+    verification = payload["verification"]
+    execution = payload["execution"]
+    usage = payload["usage"]
+    assert isinstance(verification, dict)
+    assert isinstance(execution, dict)
+    assert isinstance(usage, dict)
+    console.print(f"CXO Stage: {payload['stage_id']}")
+    console.print(f"Status: {_unknown(payload['status'])}")
+    console.print(f"Objective: {_unknown(payload['objective'])}")
+    console.print(f"Verification/tests: {_unknown(verification['tests'])}")
+    quality_gates = verification["quality_gates"]
+    assert isinstance(quality_gates, list)
+    console.print(f"Quality gates: {_detail_items([str(item) for item in quality_gates])}")
+    console.print(f"Start commit: {_unknown(payload['start_commit'])}")
+    console.print(f"End commit: {_unknown(payload['end_commit'])}")
+    changed_files = payload["changed_files"]
+    assert isinstance(changed_files, list)
+    changed_count = _unknown(payload["changed_files_count"])
+    changed_files_text = _detail_items([str(item) for item in changed_files])
+    console.print(f"Changed files ({changed_count}): {changed_files_text}")
+    for label, key in (
+        ("Decisions", "decisions"),
+        ("Failed approaches", "failed_approaches"),
+        ("Open questions", "open_questions"),
+    ):
+        items = payload[key]
+        assert isinstance(items, list)
+        console.print(f"{label}: {_detail_items([str(item) for item in items])}")
+    console.print(f"Execution model: {_unknown(execution['model'])}")
+    console.print(f"Reasoning effort: {_unknown(execution['reasoning'])}")
+    console.print(f"Retries: {_unknown(execution['retries'])}")
+    console.print(f"Input tokens: {_unknown(usage['input_tokens'])}")
+    console.print(f"Cached input tokens: {_unknown(usage['cached_input_tokens'])}")
+    console.print(f"Output tokens: {_unknown(usage['output_tokens'])}")
+    console.print(f"Reasoning-output tokens: {_unknown(usage['reasoning_output_tokens'])}")
+    console.print(f"Credits: {_unknown(usage['credits'])}")
+    measured = bool(payload["measured_telemetry"])
+    console.print(f"Measured/imported telemetry: {'yes' if measured else 'no'}")
+    imported = payload["imported_telemetry"]
+    assert isinstance(imported, list)
+    summary = [
+        f"{_unknown(item.get('source'))} ({item.get('source_path', 'unknown')}): "
+        f"status={_unknown(item.get('status'))}; events={_unknown(item.get('event_count'))}"
+        for item in imported
+        if isinstance(item, dict)
+    ]
+    console.print(f"Imported telemetry summary: {_detail_items(summary)}")
+    console.print(f"Stage provenance/source note: {_unknown(payload['source_note'])}")
+
+
+@stage_app.command("show")
+def stage_show(
+    stage_id: str = typer.Argument(..., help="Stored CXO stage ID"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Show one stored stage without changing project evidence or contacting Codex."""
+    root = _resolve_root(path)
+    detail = get_stage_detail(ProjectPaths(root).db_path, stage_id, root.name)
+    if detail is None:
+        raise typer.BadParameter(f"No stored stage found for this project: {stage_id}")
+    payload = detail.to_dict()
+    if json_output:
+        typer.echo(json.dumps({"project_root": str(root), "stage": payload}, indent=2))
+        return
+    _render_stage_detail_text(payload)
 
 
 @app.command()

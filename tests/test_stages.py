@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from typer.testing import CliRunner
 from cxo.cli import app
 from cxo.config import ProjectPaths
 from cxo.database import import_baseline, import_run_telemetry, initialize_database
-from cxo.models import ExecutionRecord, RunTelemetry, StageBaseline, UsageRecord
+from cxo.models import ExecutionRecord, RunTelemetry, StageBaseline, UsageRecord, VerificationRecord
 
 runner = CliRunner()
 
@@ -252,3 +253,117 @@ def test_stages_requires_complete_agreeing_telemetry_and_remains_project_scoped(
     assert summaries[0]["input_tokens"] == 7
     assert summaries[0]["cached_input_tokens"] == 3
     assert summaries[0]["output_tokens"] is None
+
+
+def test_stage_show_renders_complete_stage_and_matches_json(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(
+        paths.db_path,
+        record(
+            "DETAIL",
+            tmp_path.name,
+            status="PASS",
+            start_commit="start",
+            end_commit="end",
+            changed_files_count=1,
+            changed_files=["src/cxo/cli.py"],
+            verification=VerificationRecord(tests="pytest", quality_gates=["ruff"]),
+            execution=ExecutionRecord(model="gpt-5", reasoning="high", retries=0),
+            usage=UsageRecord(
+                input_tokens=10,
+                cached_input_tokens=2,
+                output_tokens=4,
+                reasoning_output_tokens=1,
+                credits=0.5,
+            ),
+            decisions=["Reuse the database path"],
+            failed_approaches=["Do not infer credits"],
+            open_questions=["None"],
+            source_note="captured report",
+        ),
+    )
+
+    text = runner.invoke(app, ["stage", "show", "DETAIL", "--project", str(tmp_path)])
+    machine = runner.invoke(app, ["stage", "show", "DETAIL", "--project", str(tmp_path), "--json"])
+
+    assert text.exit_code == 0, text.output
+    assert machine.exit_code == 0, machine.output
+    detail = json.loads(machine.output)["stage"]
+    assert detail["execution"] == {"model": "gpt-5", "reasoning": "high", "retries": 0}
+    assert detail["usage"]["reasoning_output_tokens"] == 1
+    for value in ("DETAIL", "pytest", "ruff", "src/cxo/cli.py", "captured report", "0.5"):
+        assert value in text.output
+
+
+def test_stage_show_uses_complete_imported_fallback_but_keeps_stage_values(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(paths.db_path, record("FALLBACK", tmp_path.name))
+    import_run_telemetry(
+        paths.db_path,
+        tmp_path.name,
+        "FALLBACK",
+        RunTelemetry(
+            source_path="run.jsonl",
+            source="codex exec",
+            status="SUCCESS",
+            event_count=2,
+            model_effort_transitions=[("telemetry-model", "medium")],
+            usage=UsageRecord(
+                input_tokens=12,
+                cached_input_tokens=3,
+                output_tokens=5,
+                reasoning_output_tokens=2,
+            ),
+        ),
+    )
+    fallback = runner.invoke(
+        app, ["stage", "show", "FALLBACK", "--project", str(tmp_path), "--json"]
+    )
+    assert fallback.exit_code == 0, fallback.output
+    payload = json.loads(fallback.output)["stage"]
+    assert payload["execution"]["model"] == "telemetry-model"
+    assert payload["usage"]["reasoning_output_tokens"] == 2
+    assert payload["imported_telemetry"][0]["source_path"] == "run.jsonl"
+
+    import_baseline(
+        paths.db_path,
+        record(
+            "FALLBACK",
+            tmp_path.name,
+            execution=ExecutionRecord(model="stored-model", reasoning="high", retries=1),
+            usage=UsageRecord(
+                input_tokens=1,
+                cached_input_tokens=1,
+                output_tokens=1,
+                reasoning_output_tokens=1,
+            ),
+        ),
+    )
+    authoritative = runner.invoke(
+        app, ["stage", "show", "FALLBACK", "--project", str(tmp_path), "--json"]
+    )
+    detail = json.loads(authoritative.output)["stage"]
+    assert detail["execution"]["model"] == "stored-model"
+    assert detail["usage"]["input_tokens"] == 1
+
+
+def test_stage_show_preserves_unknowns_and_is_project_scoped_and_read_only(tmp_path: Path) -> None:
+    paths = setup_cxo(tmp_path)
+    import_baseline(paths.db_path, record("UNKNOWN", tmp_path.name))
+    import_baseline(paths.db_path, record("FOREIGN", "other-project"))
+    with sqlite3.connect(paths.db_path) as connection:
+        before = list(connection.iterdump())
+
+    unknown = runner.invoke(app, ["stage", "show", "UNKNOWN", "--project", str(tmp_path), "--json"])
+    foreign = runner.invoke(app, ["stage", "show", "FOREIGN", "--project", str(tmp_path)])
+    missing = runner.invoke(app, ["stage", "show", "MISSING", "--project", str(tmp_path)])
+
+    assert unknown.exit_code == 0, unknown.output
+    detail = json.loads(unknown.output)["stage"]
+    assert detail["execution"] == {"model": None, "reasoning": None, "retries": None}
+    assert all(value is None for value in detail["usage"].values())
+    assert detail["measured_telemetry"] is False
+    assert foreign.exit_code != 0 and "No stored stage found for this project" in foreign.output
+    assert missing.exit_code != 0 and "No stored stage found for this project" in missing.output
+    with sqlite3.connect(paths.db_path) as connection:
+        assert list(connection.iterdump()) == before
