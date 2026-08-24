@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
+from statistics import median
 from typing import cast
 
 from cxo.models import (
@@ -159,6 +161,29 @@ CREATE TABLE IF NOT EXISTS local_runs (
 );
 CREATE INDEX IF NOT EXISTS local_runs_project_created_idx
 ON local_runs(project_id, local_run_id DESC);
+
+CREATE TABLE IF NOT EXISTS routing_decisions (
+    routing_decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_key TEXT NOT NULL UNIQUE,
+    project_id INTEGER NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    baseline_tier TEXT NOT NULL,
+    adaptive_tier TEXT NOT NULL,
+    effective_tier TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    safety_floor TEXT NOT NULL,
+    adaptive_applied INTEGER NOT NULL,
+    external_call_occurred INTEGER NOT NULL DEFAULT 0,
+    outcome_status TEXT,
+    outcome_ref TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS routing_decisions_project_class_idx
+ON routing_decisions(project_id, task_class, effective_tier, routing_decision_id DESC);
 """
 
 
@@ -328,6 +353,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Apply additive, idempotent migrations before every CXO database operation."""
     conn.executescript(SCHEMA)
+
     def ensure(table: str, column: str, definition: str) -> None:
         columns = {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
@@ -366,15 +392,29 @@ def insert_local_run(db_path: Path, project: str, record: dict[str, object]) -> 
                 load_duration_ns, prompt_eval_duration_ns, eval_duration_ns, error_category,
                 external_call_occurred
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (project_id, *(
-                record.get(key)
-                for key in (
-                    "run_id", "provider", "model", "route_tier", "route_confidence",
-                    "prompt_hash", "result_status", "latency_seconds", "input_tokens",
-                    "output_tokens", "load_duration_ns", "prompt_eval_duration_ns",
-                    "eval_duration_ns", "error_category", "external_call_occurred",
-                )
-            )),
+            (
+                project_id,
+                *(
+                    record.get(key)
+                    for key in (
+                        "run_id",
+                        "provider",
+                        "model",
+                        "route_tier",
+                        "route_confidence",
+                        "prompt_hash",
+                        "result_status",
+                        "latency_seconds",
+                        "input_tokens",
+                        "output_tokens",
+                        "load_duration_ns",
+                        "prompt_eval_duration_ns",
+                        "eval_duration_ns",
+                        "error_category",
+                        "external_call_occurred",
+                    )
+                ),
+            ),
         )
 
 
@@ -392,6 +432,192 @@ def get_local_runs(db_path: Path, project: str, limit: int) -> list[dict[str, ob
             (project, limit),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def record_routing_decision(db_path: Path, project: str, record: dict[str, object]) -> None:
+    """Persist advisory metadata only; callers supply a SHA-256, never prompt text."""
+    with connect(db_path) as conn:
+        project_id = _get_or_create_project(conn, project)
+        conn.execute(
+            """INSERT OR IGNORE INTO routing_decisions(
+                decision_key, project_id, prompt_hash, task_class, baseline_tier,
+                adaptive_tier, effective_tier, confidence, policy_version, evidence_json,
+                safety_floor, adaptive_applied, external_call_occurred, outcome_status, outcome_ref
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                record["decision_key"],
+                project_id,
+                record["prompt_hash"],
+                record["task_class"],
+                record["baseline_tier"],
+                record["adaptive_tier"],
+                record["effective_tier"],
+                record["confidence"],
+                record["policy_version"],
+                json.dumps(record["evidence"], sort_keys=True),
+                record["safety_floor"],
+                int(bool(record["adaptive_applied"])),
+                0,
+                record.get("outcome_status"),
+                record.get("outcome_ref"),
+            ),
+        )
+
+
+def _tier_from_model(model: str | None) -> str | None:
+    if model is None:
+        return None
+    lower = model.casefold()
+    for tier, token in (("codex-sol", "sol"), ("codex-terra", "terra"), ("codex-luna", "luna")):
+        if token in lower:
+            return tier
+    return "cheap-coding" if "cheap-coding" in lower else None
+
+
+def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, object]:
+    """Return conservative, project-scoped structured outcome counts for one class."""
+    empty: dict[str, dict[str, object]] = {}
+    if not db_path.exists():
+        return {
+            "task_class": task_class,
+            "total_outcomes": 0,
+            "by_tier": empty,
+            "provenance": ["no initialized CXO database"],
+        }
+    outcomes: dict[str, list[tuple[str, float | None]]] = {}
+    with connect(db_path) as conn:
+        # A captured stage links automatically only when its objective exactly matches a
+        # recorded prompt hash. Otherwise its outcome remains deliberately unknown.
+        stages = conn.execute(
+            """SELECT s.external_stage_id, s.objective, s.status, r.model, v.tests,
+                      v.quality_gates_json
+               FROM stages s JOIN projects p ON p.project_id=s.project_id
+               LEFT JOIN runs r ON r.stage_id=s.stage_id
+               LEFT JOIN verification v ON v.stage_id=s.stage_id WHERE p.name=?""",
+            (project,),
+        ).fetchall()
+        from cxo.routing import analyze_task
+        from cxo.routing import task_class as classify_task
+
+        for stage in stages:
+            objective = str(stage["objective"])
+            if classify_task(analyze_task(objective, [])) != task_class:
+                continue
+            tier = _tier_from_model(stage["model"])
+            if tier is None:
+                continue
+            quality = json.loads(str(stage["quality_gates_json"] or "[]"))
+            verified = bool(stage["tests"]) or bool(quality)
+            outcome = "PASS" if stage["status"] == "PASS" and verified else str(stage["status"])
+            outcomes.setdefault(tier, []).append((outcome, None))
+            prompt_hash = sha256(objective.encode("utf-8")).hexdigest()
+            conn.execute(
+                """UPDATE routing_decisions SET outcome_status=?, outcome_ref=?
+                   WHERE project_id=(SELECT project_id FROM projects WHERE name=?)
+                   AND prompt_hash=? AND outcome_status IS NULL""",
+                (outcome, f"stage:{stage['external_stage_id']}", project, prompt_hash),
+            )
+        # P5B local runs are all policy-approved non-coding local tasks, so only use them here.
+        if task_class == "low-risk-text":
+            rows = conn.execute(
+                """SELECT result_status, latency_seconds
+                   FROM local_runs JOIN projects USING(project_id)
+                   WHERE projects.name=? AND route_tier='cheap-local' ORDER BY local_run_id DESC""",
+                (project,),
+            ).fetchall()
+            outcomes["cheap-local"] = [
+                (str(row["result_status"]), row["latency_seconds"]) for row in rows
+            ]
+        rows = conn.execute(
+            """SELECT effective_tier, outcome_status
+               FROM routing_decisions JOIN projects USING(project_id)
+               WHERE projects.name=? AND task_class=? AND outcome_status IS NOT NULL
+               ORDER BY routing_decision_id DESC""",
+            (project, task_class),
+        ).fetchall()
+        for row in rows:
+            outcomes.setdefault(str(row["effective_tier"]), []).append(
+                (str(row["outcome_status"]), None)
+            )
+    by_tier: dict[str, dict[str, object]] = {}
+    for tier, values in sorted(outcomes.items()):
+        success = sum(status in {"PASS", "ACCEPT"} for status, _ in values)
+        fail = sum(status == "FAIL" for status, _ in values)
+        review = sum(status == "REVIEW" for status, _ in values)
+        unknown = len(values) - success - fail - review
+        latencies = [latency for _, latency in values if latency is not None]
+        by_tier[tier] = {
+            "completed_outcomes": success + fail + review,
+            "success": success,
+            "pass_or_accept": success,
+            "fail": fail,
+            "review": review,
+            "unknown": unknown,
+            "success_rate": success / (success + fail + review)
+            if success + fail + review
+            else None,
+            "recent_failure": any(status == "FAIL" for status, _ in values[:3]),
+            "average_latency_seconds": sum(latencies) / len(latencies) if latencies else None,
+            "median_latency_seconds": median(latencies) if latencies else None,
+        }
+    return {
+        "task_class": task_class,
+        "total_outcomes": sum(
+            int(item["completed_outcomes"])
+            for item in by_tier.values()
+            if isinstance(item["completed_outcomes"], int)
+        ),
+        "by_tier": by_tier,
+        "provenance": ["local-run telemetry", "linked route outcomes"],
+    }
+
+
+def routing_stats(db_path: Path, project: str) -> dict[str, object]:
+    """Aggregate metadata-only routing outcomes; local and Codex tokens deliberately differ."""
+    classes = (
+        "deterministic-inspection",
+        "low-risk-text",
+        "bounded-coding",
+        "debugging",
+        "refactor",
+        "architecture",
+        "high-risk",
+        "ambiguous",
+    )
+    evidence = {
+        task_class: routing_evidence(db_path, project, task_class) for task_class in classes
+    }
+    local_tokens: dict[str, int | None] = {"input_tokens": None, "output_tokens": None}
+    codex_tokens: dict[str, int | None] = {"input_tokens": None, "output_tokens": None}
+    if db_path.exists():
+        with connect(db_path) as conn:
+            local = conn.execute(
+                """SELECT SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens
+                   FROM local_runs JOIN projects USING(project_id)
+                   WHERE projects.name=?""",
+                (project,),
+            ).fetchone()
+            codex = conn.execute(
+                """SELECT SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens
+                   FROM usage u JOIN runs r USING(run_id) JOIN stages s USING(stage_id)
+                   JOIN projects p ON p.project_id=s.project_id WHERE p.name=?""",
+                (project,),
+            ).fetchone()
+            local_tokens = {
+                "input_tokens": local["input_tokens"],
+                "output_tokens": local["output_tokens"],
+            }
+            codex_tokens = {
+                "input_tokens": codex["input_tokens"],
+                "output_tokens": codex["output_tokens"],
+            }
+    return {
+        "project": project,
+        "by_task_class": evidence,
+        "tokens": {"local_model_tokens": local_tokens, "codex_tokens": codex_tokens},
+        "credits": None,
+        "external_call_occurred": False,
+    }
 
 
 def _get_or_create_project(conn: sqlite3.Connection, name: str) -> int:
@@ -444,7 +670,12 @@ def import_baseline(db_path: Path, record: StageBaseline) -> None:
         conn.execute("DELETE FROM runs WHERE stage_id=?", (stage_pk,))
         cursor = conn.execute(
             "INSERT INTO runs(stage_id, model, reasoning, retries) VALUES (?, ?, ?, ?)",
-            (stage_pk, record.execution.model, record.execution.reasoning, record.execution.retries),
+            (
+                stage_pk,
+                record.execution.model,
+                record.execution.reasoning,
+                record.execution.retries,
+            ),
         )
         assert cursor.lastrowid is not None
         run_id = cursor.lastrowid
@@ -510,12 +741,14 @@ def import_run_telemetry(
         conn.execute(
             """
             INSERT INTO telemetry_runs(
-                stage_id, source_path, source, role, parent_thread_id, thread_id, session_id, status, event_count,
+                stage_id, source_path, source, role, parent_thread_id, thread_id, session_id,
+                status, event_count,
                 started_at, ended_at, duration_seconds, input_tokens, cached_input_tokens,
                 cache_write_input_tokens, output_tokens, reasoning_output_tokens, model_effort_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(stage_id, source_path) DO UPDATE SET
-                source=excluded.source, role=excluded.role, parent_thread_id=excluded.parent_thread_id,
+                source=excluded.source, role=excluded.role,
+                parent_thread_id=excluded.parent_thread_id,
                 thread_id=excluded.thread_id, session_id=excluded.session_id,
                 status=excluded.status, event_count=excluded.event_count,
                 started_at=excluded.started_at, ended_at=excluded.ended_at,
@@ -527,13 +760,24 @@ def import_run_telemetry(
                 model_effort_json=excluded.model_effort_json
             """,
             (
-                int(stage["stage_id"]), telemetry.source_path, telemetry.source, telemetry.role,
-                telemetry.parent_thread_id, telemetry.thread_id, telemetry.session_id,
-                telemetry.status, telemetry.event_count,
-                telemetry.started_at, telemetry.ended_at, telemetry.duration_seconds,
-                telemetry.usage.input_tokens, telemetry.usage.cached_input_tokens,
-                telemetry.usage.cache_write_input_tokens, telemetry.usage.output_tokens,
-                telemetry.usage.reasoning_output_tokens, json.dumps(telemetry.model_effort_transitions),
+                int(stage["stage_id"]),
+                telemetry.source_path,
+                telemetry.source,
+                telemetry.role,
+                telemetry.parent_thread_id,
+                telemetry.thread_id,
+                telemetry.session_id,
+                telemetry.status,
+                telemetry.event_count,
+                telemetry.started_at,
+                telemetry.ended_at,
+                telemetry.duration_seconds,
+                telemetry.usage.input_tokens,
+                telemetry.usage.cached_input_tokens,
+                telemetry.usage.cache_write_input_tokens,
+                telemetry.usage.output_tokens,
+                telemetry.usage.reasoning_output_tokens,
+                json.dumps(telemetry.model_effort_transitions),
             ),
         )
 
@@ -799,7 +1043,9 @@ def get_stage_baseline(
         ).fetchone()
         usage = None
         if run is not None:
-            usage = conn.execute("SELECT * FROM usage WHERE run_id=?", (int(run["run_id"]),)).fetchone()
+            usage = conn.execute(
+                "SELECT * FROM usage WHERE run_id=?", (int(run["run_id"]),)
+            ).fetchone()
         verification = conn.execute(
             "SELECT * FROM verification WHERE stage_id=?", (stage_pk,)
         ).fetchone()

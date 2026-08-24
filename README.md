@@ -63,6 +63,8 @@ cxo providers
 cxo providers --json
 cxo route next-task.md
 cxo route next-task.md --json
+cxo routing stats
+cxo routing stats --json
 cxo local configure --model qwen3:1.7b
 cxo local status --json
 cxo local run next-task.md
@@ -139,18 +141,34 @@ project-scoped local evidence. `--top-k` remains a maximum number of relevant hi
 stages, not a quota. `--context-budget-chars` (default: 3500) caps historical context only;
 the verbatim user task is excluded from that budget and appears exactly once.
 
-## Advisory routing (P5A)
+## Advisory routing (P6A)
 
-`cxo route <prompt-file>` is a deterministic, read-only recommendation. It never runs a task,
-changes Codex settings, calls a model, or spends provider credits. Normal text is already
-explanatory; `--explain` is accepted as an explicit alias. `--json` includes extracted signals,
-considered tiers, rule hits, decision provenance, and `external_call_occurred: false`.
+`cxo route <prompt-file>` first calculates the fixed P5A **baseline**, then calculates an
+evidence-aware **adaptive** recommendation from structured local CXO telemetry. The **effective**
+route is the advice to use now. P6A defaults to `routing.mode = "shadow"`: the baseline remains
+effective even where adaptive evidence suggests a different tier. Setting `routing.mode =
+"adaptive"` permits an eligible change only after all safety and availability gates pass.
+
+Routing is advisory and never runs a task, changes Codex settings, calls a model, or spends
+provider credits. It stores only decision metadata and a SHA-256 prompt hash—never prompt or
+response text—and reports `external_call_occurred: false`. Normal text is explanatory; `--json`
+includes signals/class, baseline/adaptive/effective tiers, evidence, safety floor, availability,
+policy mode/version, and provenance. `cxo routing stats` provides the same project-scoped,
+metadata-only evidence summary by task class and tier.
 
 The normalized tiers are `deterministic`, `cheap-local`, `cheap-coding`, `codex-luna`,
 `codex-terra`, and `codex-sol`. The policy only selects deterministic when a known local CXO
 procedure can satisfy the request, uses cheap tiers for clearly bounded low-risk work, and keeps
 destructive, security-sensitive, ambiguous high-impact, and broad architectural work on a
 conservative Codex route with escalation advice.
+
+Down-routing needs at least three comparable completed outcomes, a success rate of at least 0.90,
+no recent comparable failure, an available configured tier, no ambiguity, and no safety-floor
+conflict. `ACCEPT` and verified stage `PASS` count as success; `REVIEW` is not a clean success;
+`FAIL` blocks or escalates. High-risk, architecture/refactor, ambiguous high-impact, exact
+deterministic, and local-execution boundaries are hard constraints. In particular, cheap-local
+evidence never routes coding/edit work to cheap-local. Missing Luna/Terra/Sol comparisons remain
+insufficient evidence rather than inferred model performance.
 
 `cxo providers` lists only provider/model metadata from private `.cxo/providers.json`; the
 generated file starts empty, contains no secrets, and is Git-ignored. Missing or malformed
@@ -186,7 +204,8 @@ Each generation has a deterministic result status: `ACCEPT` passed the local saf
 `REVIEW` preserves the answer but requires manual review; `FAIL` means no acceptable result was
 produced. Local telemetry is metadata-only: it stores a prompt SHA-256 and timing/token fields,
 never raw prompt or response. **LOCAL MODEL TOKENS are not Codex tokens or Codex credits** and are
-never mixed into usage or weekly-credit reporting.
+never mixed into usage, routing statistics, or weekly-credit reporting. Credits remain unknown
+unless directly measured; CXO never derives them from either token category.
 
 CXO follows an escalation hierarchy:
 

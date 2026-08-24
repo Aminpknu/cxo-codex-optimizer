@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 import typer
 from pydantic import ValidationError
@@ -12,7 +14,7 @@ from rich.table import Table
 from cxo import __version__
 from cxo.app_server import AppServerClient, AppServerError
 from cxo.capture import begin_capture, finish_capture, safe_stage_name
-from cxo.config import ProjectPaths, default_config_text
+from cxo.config import ProjectPaths, default_config_text, routing_mode
 from cxo.database import (
     compare_stage_details,
     counts,
@@ -26,6 +28,9 @@ from cxo.database import (
     import_run_telemetry,
     initialize_database,
     insert_local_run,
+    record_routing_decision,
+    routing_evidence,
+    routing_stats,
 )
 from cxo.desktop_telemetry import (
     DesktopThread,
@@ -54,7 +59,7 @@ from cxo.preflight import (
     write_preflight,
 )
 from cxo.providers import ProviderConfig, ProviderModel, default_provider_config_text, load_registry
-from cxo.routing import analyze_task, recommend, route_payload
+from cxo.routing import analyze_task, provider_availability, recommend, route_payload, task_class
 from cxo.stage_validation import validate_stage
 from cxo.telemetry import (
     AccountTelemetry,
@@ -71,11 +76,13 @@ capture_app = typer.Typer(help="Capture fresh staged Codex work")
 telemetry_app = typer.Typer(help="Import and view measured Codex exec telemetry")
 stage_app = typer.Typer(help="Inspect one stored CXO stage")
 local_app = typer.Typer(help="Explicit, local-only non-coding Ollama execution")
+routing_app = typer.Typer(help="Evidence-aware advisory routing inspection")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(capture_app, name="capture")
 app.add_typer(telemetry_app, name="telemetry")
 app.add_typer(stage_app, name="stage")
 app.add_typer(local_app, name="local")
+app.add_typer(routing_app, name="routing")
 console = Console()
 
 
@@ -307,8 +314,7 @@ def _render_compared_stage_text(label: str, payload: dict[str, object]) -> None:
         f"output={_unknown(usage['output_tokens'])}; credits={_unknown(usage['credits'])}"
     )
     console.print(
-        "  Measured/imported telemetry: "
-        f"{'yes' if bool(payload['measured_telemetry']) else 'no'}"
+        f"  Measured/imported telemetry: {'yes' if bool(payload['measured_telemetry']) else 'no'}"
     )
 
 
@@ -438,9 +444,7 @@ def stage_compare(
         if detail is None
     ]
     if missing:
-        raise typer.BadParameter(
-            "No stored stage found for this project: " + "; ".join(missing)
-        )
+        raise typer.BadParameter("No stored stage found for this project: " + "; ".join(missing))
     assert left is not None
     assert right is not None
     comparison = compare_stage_details(left, right)
@@ -464,9 +468,7 @@ def stages(
         raise typer.BadParameter("status must be PASS or FAIL", param_hint="--status")
     root = _resolve_root(path)
     paths = ProjectPaths(root)
-    records = get_stage_summaries(
-        paths.db_path, root.name, status=normalized_status, limit=limit
-    )
+    records = get_stage_summaries(paths.db_path, root.name, status=normalized_status, limit=limit)
     if json_output:
         typer.echo(
             json.dumps(
@@ -480,22 +482,21 @@ def stages(
         return
     console.print("CXO Stage History (newest first)")
     for record in records:
-        console.print(f"{record.stage_id} ({record.status}): {_terminal_objective(record.objective)}")
+        console.print(
+            f"{record.stage_id} ({record.status}): {_terminal_objective(record.objective)}"
+        )
         console.print(
             f"  commits: {_unknown(record.start_commit)} -> {_unknown(record.end_commit)}"
         )
         console.print(
-            f"  execution: model={_unknown(record.model)}; "
-            f"reasoning={_unknown(record.reasoning)}"
+            f"  execution: model={_unknown(record.model)}; reasoning={_unknown(record.reasoning)}"
         )
         console.print(
             f"  tokens: input={_unknown(record.input_tokens)}; "
             f"cached_input={_unknown(record.cached_input_tokens)}; "
             f"output={_unknown(record.output_tokens)}"
         )
-        console.print(
-            f"  measured telemetry: {'yes' if record.measured_telemetry else 'no'}"
-        )
+        console.print(f"  measured telemetry: {'yes' if record.measured_telemetry else 'no'}")
 
 
 def _acquire_usage_telemetry() -> AccountTelemetry:
@@ -618,10 +619,13 @@ def telemetry_show(
     console.print(table)
     for run in record.telemetry_runs:
         if run.source == "Desktop/vscode":
-            transitions = ", ".join(
-                f"{model or 'unknown'}/{effort or 'unknown'}"
-                for model, effort in run.model_effort_transitions
-            ) or "unknown"
+            transitions = (
+                ", ".join(
+                    f"{model or 'unknown'}/{effort or 'unknown'}"
+                    for model, effort in run.model_effort_transitions
+                )
+                or "unknown"
+            )
             console.print(
                 f"Desktop/vscode root/subagent={run.role or 'unknown'}; thread={run.thread_id or 'unknown'}; "
                 f"parent={run.parent_thread_id or 'unknown'}; window={run.started_at or 'unknown'}..{run.ended_at or 'unknown'}; "
@@ -643,7 +647,9 @@ def telemetry_show(
             for field in fields:
                 numbers = [getattr(run.usage, field) for run in selected]
                 total = sum(number for number in numbers if number is not None)
-                values.append(f"{field}={total if len(numbers) == sum(number is not None for number in numbers) else 'unknown'}")
+                values.append(
+                    f"{field}={total if len(numbers) == sum(number is not None for number in numbers) else 'unknown'}"
+                )
             return ", ".join(values)
 
         console.print(f"Desktop root usage: {totals('root')}")
@@ -686,7 +692,10 @@ def telemetry_desktop(
             continue
         root_candidates.append(thread)
         parsed = parse_desktop_rollout(
-            thread.rollout_path, record.capture_started_at, record.capture_finished_at, thread.thread_id
+            thread.rollout_path,
+            record.capture_started_at,
+            record.capture_finished_at,
+            thread.thread_id,
         )
         if parsed.event_count:
             root_telemetry_by_id[thread.thread_id] = parsed
@@ -743,6 +752,7 @@ def telemetry_desktop(
         for child_telemetry in descendants:
             import_run_telemetry(paths.db_path, root.name, stage, child_telemetry)
     if dry_run:
+
         def usage_text(runs: list[RunTelemetry]) -> str:
             fields = (
                 "input_tokens",
@@ -755,7 +765,11 @@ def telemetry_desktop(
             for field in fields:
                 numbers = [getattr(run.usage, field) for run in runs]
                 value = sum(number for number in numbers if number is not None)
-                rendered = value if numbers and all(number is not None for number in numbers) else "unknown"
+                rendered = (
+                    value
+                    if numbers and all(number is not None for number in numbers)
+                    else "unknown"
+                )
                 values.append(f"{field}={rendered}")
             return ", ".join(values)
 
@@ -764,12 +778,16 @@ def telemetry_desktop(
         console.print(f"Stage window: {record.capture_started_at} .. {record.capture_finished_at}")
         console.print(f"Selected root thread: {selected.thread_id}")
         console.print(f"Source: {telemetry.source or 'unknown'}")
-        console.print(f"Model/effort transitions: {telemetry.model_effort_transitions or 'unknown'}")
+        console.print(
+            f"Model/effort transitions: {telemetry.model_effort_transitions or 'unknown'}"
+        )
         console.print(f"Root token events: {telemetry.event_count}")
         console.print(f"Root usage: {usage_text([telemetry])}")
         console.print(f"Descendants included: {len(descendants)}")
         console.print(f"Descendant aggregate usage: {usage_text(descendants)}")
-        console.print(f"Total stage usage: {usage_text([telemetry, *descendants])}; credits=unknown")
+        console.print(
+            f"Total stage usage: {usage_text([telemetry, *descendants])}; credits=unknown"
+        )
         console.print("Per-thread provenance:")
         for run in [telemetry, *descendants]:
             console.print(
@@ -890,15 +908,33 @@ def _render_route_text(payload: dict[str, object]) -> None:
     assert isinstance(recommendation, dict)
     assert isinstance(provenance, dict)
     assert isinstance(signals, dict)
+    evidence = payload["evidence"]
+    assert isinstance(evidence, dict)
     console.print("CXO Route Advice (advisory only; no task executed)")
+    console.print(f"Baseline: {payload['baseline_tier']}")
+    console.print(f"Adaptive: {payload['adaptive_tier']}")
+    console.print(f"Effective: {payload['effective_tier']}")
+    console.print(f"Adaptive applied: {'yes' if payload['adaptive_applied'] else 'no'}")
+    console.print(f"Routing mode: {payload['policy_mode']}")
+    console.print(f"Task class: {payload['task_class']}")
+    console.print(f"Safety floor: {payload['safety_floor']}")
+    console.print(f"Evidence sufficient: {'yes' if payload['evidence_sufficient'] else 'no'}")
+    console.print(f"Evidence outcomes: {evidence['total_outcomes']}")
+    # Preserve this established label for P5A text consumers.
     console.print(f"Recommended tier: {recommendation['tier']}")
-    console.print(f"Confidence: {recommendation['confidence']}")
+    console.print(f"Confidence: {payload['confidence']}")
     console.print("Reasons:")
     for reason in recommendation["reasons"]:
         console.print(f"- {reason}")
-    console.print(f"Human confirmation: {'recommended' if recommendation['human_confirmation_recommended'] else 'not required by policy'}")
-    console.print(f"Include CXO preflight: {'yes' if recommendation['include_preflight'] else 'no'}")
-    console.print(f"Suggested Codex reasoning: {recommendation['suggested_reasoning_effort'] or 'n/a'}")
+    console.print(
+        f"Human confirmation: {'recommended' if recommendation['human_confirmation_recommended'] else 'not required by policy'}"
+    )
+    console.print(
+        f"Include CXO preflight: {'yes' if recommendation['include_preflight'] else 'no'}"
+    )
+    console.print(
+        f"Suggested Codex reasoning: {recommendation['suggested_reasoning_effort'] or 'n/a'}"
+    )
     console.print(f"Verified historical matches: {signals['verified_history_count']}")
     console.print("Escalation conditions:")
     for condition in recommendation["escalation_conditions"]:
@@ -906,6 +942,43 @@ def _render_route_text(payload: dict[str, object]) -> None:
     console.print(f"Provider config: {provenance['provider_config_source']}")
     console.print("External provider/model call: no")
     console.print("Cost: unknown (CXO does not infer credits from tokens or route tier.)")
+
+
+@routing_app.command("stats")
+def routing_stats_command(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+) -> None:
+    """Summarize project-scoped routing evidence without prompts or responses."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    payload = routing_stats(paths.db_path, root.name)
+    models, source, error = load_registry(paths.providers_path)
+    payload["provider_availability"] = provider_availability(models)
+    payload["provider_config_source"] = source
+    payload["provider_config_error"] = error
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print("CXO Routing evidence (metadata only; no prompts/responses)")
+    by_task_class = payload["by_task_class"]
+    assert isinstance(by_task_class, dict)
+    for class_name, summary in by_task_class.items():
+        assert isinstance(summary, dict)
+        console.print(f"{class_name}: {summary['total_outcomes']} completed outcomes")
+        by_tier = summary["by_tier"]
+        assert isinstance(by_tier, dict)
+        for tier, tier_counts in by_tier.items():
+            assert isinstance(tier_counts, dict)
+            console.print(
+                f"  {tier}: success={tier_counts['success']} FAIL={tier_counts['fail']} "
+                f"REVIEW={tier_counts['review']} unknown={tier_counts['unknown']}"
+            )
+    tokens = payload["tokens"]
+    assert isinstance(tokens, dict)
+    console.print(f"LOCAL MODEL TOKENS: {tokens['local_model_tokens']}")
+    console.print(f"CODEX TOKENS: {tokens['codex_tokens']}")
+    console.print("Credits: unknown; CXO never infers credits from tokens.")
 
 
 @app.command()
@@ -916,7 +989,12 @@ def providers(
     """List normalized provider metadata without reading or printing credentials."""
     root = _resolve_root(path)
     models, source, error = load_registry(ProjectPaths(root).providers_path)
-    payload: dict[str, object] = {"project": root.name, "provider_config_source": source, "provider_config_error": error, "models": [model.model_dump() for model in models]}
+    payload: dict[str, object] = {
+        "project": root.name,
+        "provider_config_source": source,
+        "provider_config_error": error,
+        "models": [model.model_dump() for model in models],
+    }
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
         return
@@ -932,7 +1010,14 @@ def providers(
     table.add_column("Coding")
     table.add_column("Privacy")
     for model in models:
-        table.add_row(model.tier, f"{model.provider_id}/{model.model_id}", "yes" if model.enabled else "no", "local" if model.local else "cloud", "yes" if model.coding_capable else "no", model.privacy)
+        table.add_row(
+            model.tier,
+            f"{model.provider_id}/{model.model_id}",
+            "yes" if model.enabled else "no",
+            "local" if model.local else "cloud",
+            "yes" if model.coding_capable else "no",
+            model.privacy,
+        )
     console.print(table)
 
 
@@ -941,14 +1026,22 @@ def _local_status_payload(root: Path) -> dict[str, object]:
     models, source, config_error = load_registry(paths.providers_path)
     provider = selected_ollama(models)
     payload: dict[str, object] = {
-        "project": root.name, "provider": "ollama", "provider_config_source": source,
-        "provider_config_error": config_error, "configured": provider is not None,
-        "execution_enabled": provider is not None, "external_call_occurred": False,
+        "project": root.name,
+        "provider": "ollama",
+        "provider_config_source": source,
+        "provider_config_error": config_error,
+        "configured": provider is not None,
+        "execution_enabled": provider is not None,
+        "external_call_occurred": False,
         "endpoint": provider.endpoint if provider else None,
-        "model": provider.model_id if provider else None, "model_available": None,
-        "reachable": False, "provider_type": "local-ollama", "error_category": None,
+        "model": provider.model_id if provider else None,
+        "model_available": None,
+        "reachable": False,
+        "provider_type": "local-ollama",
+        "error_category": None,
         "advice": "Run `cxo local configure --model qwen3:1.7b` to explicitly configure local Ollama."
-        if provider is None else None,
+        if provider is None
+        else None,
     }
     if provider is None:
         return payload
@@ -957,12 +1050,17 @@ def _local_status_payload(root: Path) -> dict[str, object]:
     except OllamaError as exc:
         payload.update(error_category=exc.category, advice=str(exc))
         return payload
-    payload.update(reachable=status.reachable, model_available=status.model_available,
-                   error_category=status.error_category)
+    payload.update(
+        reachable=status.reachable,
+        model_available=status.model_available,
+        error_category=status.error_category,
+    )
     if status.error:
         payload["advice"] = f"{status.error} Start Ollama locally, then retry."
     elif not status.model_available:
-        payload["advice"] = f"Model `{provider.model_id}` is not installed locally; run `ollama pull {provider.model_id}`."
+        payload["advice"] = (
+            f"Model `{provider.model_id}` is not installed locally; run `ollama pull {provider.model_id}`."
+        )
     else:
         payload["advice"] = "Local-only execution is available for safe cheap-local tasks."
     return payload
@@ -971,7 +1069,9 @@ def _local_status_payload(root: Path) -> dict[str, object]:
 @local_app.command("configure")
 def local_configure(
     model: str = typer.Option("qwen3:1.7b", "--model", help="Installed Ollama model name"),
-    endpoint: str = typer.Option("http://127.0.0.1:11434", "--endpoint", help="Loopback Ollama HTTP endpoint"),
+    endpoint: str = typer.Option(
+        "http://127.0.0.1:11434", "--endpoint", help="Loopback Ollama HTTP endpoint"
+    ),
     path: Path = typer.Option(Path("."), "--project", help="Project directory"),
 ) -> None:
     """Explicitly configure metadata-only, local Ollama execution."""
@@ -986,11 +1086,28 @@ def local_configure(
     if paths.providers_path.exists():
         existing, _, error = load_registry(paths.providers_path)
         if error:
-            raise typer.BadParameter("Provider configuration is invalid; repair it before configuring.")
-        existing = [item for item in existing if item.provider_id not in {"builtin", "placeholder", "codex", "ollama"}]
-    configured = ProviderModel(provider_id="ollama", model_id=model, tier="cheap-local", enabled=True,
-                               local=True, coding_capable=False, privacy="local", endpoint=endpoint)
-    paths.providers_path.write_text(ProviderConfig(models=[configured, *existing]).model_dump_json(indent=2) + "\n", encoding="utf-8")
+            raise typer.BadParameter(
+                "Provider configuration is invalid; repair it before configuring."
+            )
+        existing = [
+            item
+            for item in existing
+            if item.provider_id not in {"builtin", "placeholder", "codex", "ollama"}
+        ]
+    configured = ProviderModel(
+        provider_id="ollama",
+        model_id=model,
+        tier="cheap-local",
+        enabled=True,
+        local=True,
+        coding_capable=False,
+        privacy="local",
+        endpoint=endpoint,
+    )
+    paths.providers_path.write_text(
+        ProviderConfig(models=[configured, *existing]).model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+    )
     console.print(f"Configured local-only Ollama: {model} at {endpoint}")
 
 
@@ -1005,9 +1122,14 @@ def local_status(
         typer.echo(json.dumps(payload, indent=2))
         return
     console.print("CXO Local Ollama status (no generation; external/cloud call: no)")
-    for label, key in (("Configured", "configured"), ("Endpoint", "endpoint"), ("Model", "model"),
-                       ("Reachable", "reachable"), ("Model available", "model_available"),
-                       ("Execution enabled", "execution_enabled")):
+    for label, key in (
+        ("Configured", "configured"),
+        ("Endpoint", "endpoint"),
+        ("Model", "model"),
+        ("Reachable", "reachable"),
+        ("Model available", "model_available"),
+        ("Execution enabled", "execution_enabled"),
+    ):
         console.print(f"{label}: {payload[key]}")
     console.print(f"Advice: {payload['advice']}")
 
@@ -1020,10 +1142,19 @@ def _local_run_payload(root: Path, prompt: str) -> dict[str, object]:
     route = route_payload(prompt, records, state, source, config_error)
     signals = analyze_task(prompt, records)
     decision = recommend(signals)
-    result: dict[str, object] = {"route": route, "provider": None, "model": None,
-                                 "local_only": True, "external_call_occurred": False,
-                                 "ollama_called": False, "response": None, "latency_seconds": None,
-                                 "input_tokens": None, "output_tokens": None, "result_status": "FAIL"}
+    result: dict[str, object] = {
+        "route": route,
+        "provider": None,
+        "model": None,
+        "local_only": True,
+        "external_call_occurred": False,
+        "ollama_called": False,
+        "response": None,
+        "latency_seconds": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "result_status": "FAIL",
+    }
     reason = refusal(decision, signals)
     if reason:
         result.update(error_category="policy_refusal", escalation_advice=reason)
@@ -1032,21 +1163,35 @@ def _local_run_payload(root: Path, prompt: str) -> dict[str, object]:
         return result
     provider = selected_ollama(models)
     if provider is None:
-        result.update(error_category="not_configured", escalation_advice="Configure local Ollama explicitly with `cxo local configure`.")
+        result.update(
+            error_category="not_configured",
+            escalation_advice="Configure local Ollama explicitly with `cxo local configure`.",
+        )
         return result
     status = _local_status_payload(root)
     if not status["reachable"] or not status["model_available"]:
-        result.update(provider="ollama", model=provider.model_id, error_category=status["error_category"] or "model_missing",
-                      escalation_advice=status["advice"])
+        result.update(
+            provider="ollama",
+            model=provider.model_id,
+            error_category=status["error_category"] or "model_missing",
+            escalation_advice=status["advice"],
+        )
         return result
     raw = run_local(OllamaAdapter(provider.endpoint or ""), provider, prompt, decision)
     result.update(raw, ollama_called=True, provider="ollama", model=provider.model_id)
-    result["escalation_advice"] = ("Review this local response manually or escalate to Codex."
-                                   if raw["result_status"] == "REVIEW" else
-                                   "Retry after resolving the local Ollama error; CXO will not fall back to cloud or Codex."
-                                   if raw["result_status"] == "FAIL" else None)
+    result["escalation_advice"] = (
+        "Review this local response manually or escalate to Codex."
+        if raw["result_status"] == "REVIEW"
+        else "Retry after resolving the local Ollama error; CXO will not fall back to cloud or Codex."
+        if raw["result_status"] == "FAIL"
+        else None
+    )
     if paths.db_path.exists():
-        insert_local_run(paths.db_path, root.name, {key: value for key, value in raw.items() if key != "response"})
+        insert_local_run(
+            paths.db_path,
+            root.name,
+            {key: value for key, value in raw.items() if key != "response"},
+        )
     return result
 
 
@@ -1076,8 +1221,12 @@ def local_run(
     if payload["response"]:
         console.print("Response:")
         console.print(payload["response"])
-    console.print(f"Latency: {payload['latency_seconds'] if payload['latency_seconds'] is not None else 'unknown'} seconds")
-    console.print(f"LOCAL MODEL TOKENS: prompt={payload['input_tokens'] or 'unknown'}, output={payload['output_tokens'] or 'unknown'}")
+    console.print(
+        f"Latency: {payload['latency_seconds'] if payload['latency_seconds'] is not None else 'unknown'} seconds"
+    )
+    console.print(
+        f"LOCAL MODEL TOKENS: prompt={payload['input_tokens'] or 'unknown'}, output={payload['output_tokens'] or 'unknown'}"
+    )
     if payload.get("escalation_advice"):
         console.print(f"Next safe action: {payload['escalation_advice']}")
 
@@ -1091,15 +1240,21 @@ def local_history(
     """Show project-scoped metadata-only local execution telemetry."""
     root = _resolve_root(path)
     rows = get_local_runs(ProjectPaths(root).db_path, root.name, limit)
-    payload = {"project": root.name, "runs": rows, "external_call_occurred": False,
-               "token_label": "LOCAL MODEL TOKENS"}
+    payload = {
+        "project": root.name,
+        "runs": rows,
+        "external_call_occurred": False,
+        "token_label": "LOCAL MODEL TOKENS",
+    }
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
         return
     console.print("CXO Local history (metadata only; LOCAL MODEL TOKENS are not Codex credits)")
     for row in rows:
-        console.print(f"{row['created_at']} {row['result_status']} {row['provider']}/{row['model']} "
-                      f"prompt={row['input_tokens'] or 'unknown'} output={row['output_tokens'] or 'unknown'}")
+        console.print(
+            f"{row['created_at']} {row['result_status']} {row['provider']}/{row['model']} "
+            f"prompt={row['input_tokens'] or 'unknown'} output={row['output_tokens'] or 'unknown'}"
+        )
 
 
 @app.command()
@@ -1107,9 +1262,11 @@ def route(
     prompt_file: Path = typer.Argument(..., help="UTF-8 file containing the task to advise on"),
     path: Path = typer.Option(Path("."), "--project", help="Project directory"),
     json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
-    explain: bool = typer.Option(False, "--explain", help="Normal text output is already explanatory"),
+    explain: bool = typer.Option(
+        False, "--explain", help="Normal text output is already explanatory"
+    ),
 ) -> None:
-    """Recommend a normalized execution tier; this P5A command never executes a task."""
+    """Recommend a baseline and evidence-aware tier; this command never executes a task."""
     del explain
     prompt = _read_route_prompt(prompt_file)
     root = _resolve_root(path)
@@ -1119,8 +1276,30 @@ def route(
         raise typer.BadParameter(f"Unable to inspect Git state: {exc}") from exc
     paths = ProjectPaths(root)
     records = get_stage_baselines(paths.db_path, root.name) if paths.db_path.exists() else []
-    _, source, error = load_registry(paths.providers_path)
-    payload = route_payload(prompt, records, state, source, error)
+    models, source, error = load_registry(paths.providers_path)
+    signals = analyze_task(prompt, records)
+    evidence = routing_evidence(paths.db_path, root.name, task_class(signals))
+    payload = route_payload(
+        prompt, records, state, source, error, models, evidence, routing_mode(paths.config_path)
+    )
+    if paths.db_path.exists():
+        record_routing_decision(
+            paths.db_path,
+            root.name,
+            {
+                "decision_key": str(uuid4()),
+                "prompt_hash": sha256(prompt.encode("utf-8")).hexdigest(),
+                "task_class": payload["task_class"],
+                "baseline_tier": payload["baseline_tier"],
+                "adaptive_tier": payload["adaptive_tier"],
+                "effective_tier": payload["effective_tier"],
+                "confidence": payload["confidence"],
+                "policy_version": payload["policy_version"],
+                "evidence": payload["evidence"],
+                "safety_floor": payload["safety_floor"],
+                "adaptive_applied": payload["adaptive_applied"],
+            },
+        )
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
         return
@@ -1156,7 +1335,10 @@ def capture_begin(
 def capture_finish(
     stage: str = typer.Argument(..., help="Stage ID previously passed to `cxo capture begin`"),
     report: Path | None = typer.Option(
-        None, "--report", dir_okay=False, help="Codex report file; defaults to .cxo/reports/<stage>.md"
+        None,
+        "--report",
+        dir_okay=False,
+        help="Codex report file; defaults to .cxo/reports/<stage>.md",
     ),
     status: StageStatus = typer.Option(
         "UNKNOWN", "--status", help="PASS, FAIL, PARTIAL, or UNKNOWN"

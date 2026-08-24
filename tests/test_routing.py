@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import json
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 
 from typer.testing import CliRunner
 
 from cxo.cli import app
 from cxo.config import ProjectPaths
-from cxo.database import import_baseline, initialize_database
+from cxo.database import (
+    connect,
+    import_baseline,
+    initialize_database,
+    record_routing_decision,
+    routing_evidence,
+    routing_stats,
+)
 from cxo.git_state import GitState
 from cxo.models import StageBaseline
-from cxo.providers import load_registry
+from cxo.providers import ProviderModel, load_registry
 from cxo.routing import analyze_task, recommend, route_payload
 
 runner = CliRunner()
@@ -145,3 +153,107 @@ def test_providers_never_print_auth_material(tmp_path: Path) -> None:
     assert "Configuration source: built-in-fallback" in text_result.output
     assert "private-value" not in text_result.output
     assert "private-value" not in json_result.output
+
+
+def _enabled_cheap_coding() -> list[ProviderModel]:
+    return [
+        ProviderModel(
+            provider_id="test",
+            model_id="test-coder",
+            tier="cheap-coding",
+            enabled=True,
+            local=False,
+            coding_capable=True,
+            privacy="test",
+        )
+    ]
+
+
+def _routing_record(key: str, outcome: str) -> dict[str, object]:
+    return {
+        "decision_key": key,
+        "prompt_hash": sha256(key.encode()).hexdigest(),
+        "task_class": "debugging",
+        "baseline_tier": "codex-luna",
+        "adaptive_tier": "cheap-coding",
+        "effective_tier": "cheap-coding",
+        "confidence": "medium",
+        "policy_version": "P6A-1",
+        "evidence": {"by_tier": {}},
+        "safety_floor": "cheap-coding",
+        "adaptive_applied": False,
+        "outcome_status": outcome,
+    }
+
+
+def test_adaptive_policy_is_shadowed_and_respects_safety_floors(tmp_path: Path) -> None:
+    repo(tmp_path)
+    paths = ProjectPaths(tmp_path)
+    initialize_database(paths.db_path)
+    for index in range(3):
+        record_routing_decision(paths.db_path, tmp_path.name, _routing_record(str(index), "PASS"))
+    state = GitState(root=str(tmp_path), branch="main", commit="abc", dirty=False, changed_files=[])
+    prompt = "Debug the failing repository test and explain the cause."
+    evidence = routing_evidence(paths.db_path, tmp_path.name, "debugging")
+    shadow = route_payload(prompt, [], state, "test", None, _enabled_cheap_coding(), evidence)
+    assert shadow["baseline_tier"] == "codex-luna"
+    assert shadow["adaptive_tier"] == "cheap-coding"
+    assert shadow["evidence_sufficient"] is True
+    assert shadow["effective_tier"] == "codex-luna"
+    assert shadow["adaptive_applied"] is False
+    adaptive = route_payload(
+        prompt, [], state, "test", None, _enabled_cheap_coding(), evidence, "adaptive"
+    )
+    assert adaptive["effective_tier"] == "cheap-coding"
+    assert adaptive["adaptive_applied"] is True
+    high_risk = route_payload(
+        "Delete production credentials.",
+        [],
+        state,
+        "test",
+        None,
+        _enabled_cheap_coding(),
+        evidence,
+        "adaptive",
+    )
+    assert high_risk["effective_tier"] == high_risk["safety_floor"] == "codex-sol"
+    deterministic = route_payload(
+        "Show the current CXO project status without modifying state.",
+        [],
+        state,
+        "test",
+        None,
+        _enabled_cheap_coding(),
+        evidence,
+        "adaptive",
+    )
+    assert deterministic["effective_tier"] == "deterministic"
+
+
+def test_recent_failure_blocks_downroute_and_stats_remain_private(tmp_path: Path) -> None:
+    repo(tmp_path)
+    paths = ProjectPaths(tmp_path)
+    initialize_database(paths.db_path)
+    for index in range(3):
+        record_routing_decision(paths.db_path, tmp_path.name, _routing_record(str(index), "PASS"))
+    record_routing_decision(paths.db_path, tmp_path.name, _routing_record("recent", "FAIL"))
+    evidence = routing_evidence(paths.db_path, tmp_path.name, "debugging")
+    cheap = evidence["by_tier"]["cheap-coding"]
+    assert cheap["recent_failure"] is True
+    state = GitState(root=str(tmp_path), branch="main", commit="abc", dirty=False, changed_files=[])
+    payload = route_payload(
+        "Debug the failing repository test and explain the cause.",
+        [],
+        state,
+        "test",
+        None,
+        _enabled_cheap_coding(),
+        evidence,
+        "adaptive",
+    )
+    assert payload["adaptive_tier"] == payload["effective_tier"] == "codex-luna"
+    stats = routing_stats(paths.db_path, tmp_path.name)
+    assert set(stats["tokens"]) == {"local_model_tokens", "codex_tokens"}
+    with connect(paths.db_path) as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(routing_decisions)")}
+    assert "prompt" not in columns and "prompt_hash" in columns

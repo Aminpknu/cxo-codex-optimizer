@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-
 
 CXO_DIRNAME = ".cxo"
 DB_FILENAME = "cxo.sqlite"
@@ -69,7 +69,21 @@ primary_metric = "codex_credits_per_successful_stage"
 
 [routing]
 enabled = false
+mode = "shadow"
 
 [providers]
 third_party_cloud_enabled = false
 '''
+
+
+def routing_mode(path: Path) -> str:
+    """Read the narrow, safe P6A mode setting; malformed or missing means shadow."""
+    if not path.exists():
+        return "shadow"
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        routing = raw.get("routing", {})
+        mode = routing.get("mode", "shadow") if isinstance(routing, dict) else "shadow"
+        return mode if mode in {"shadow", "adaptive"} else "shadow"
+    except (OSError, tomllib.TOMLDecodeError):
+        return "shadow"
