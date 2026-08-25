@@ -924,7 +924,9 @@ def _render_route_text(payload: dict[str, object]) -> None:
     console.print(f"Recommended tier: {recommendation['tier']}")
     console.print(f"Confidence: {payload['confidence']}")
     console.print("Reasons:")
-    for reason in recommendation["reasons"]:
+    route_reasons = payload["reasons"]
+    assert isinstance(route_reasons, list)
+    for reason in route_reasons:
         console.print(f"- {reason}")
     console.print(
         f"Human confirmation: {'recommended' if recommendation['human_confirmation_recommended'] else 'not required by policy'}"
@@ -940,6 +942,8 @@ def _render_route_text(payload: dict[str, object]) -> None:
     for condition in recommendation["escalation_conditions"]:
         console.print(f"- {condition}")
     console.print(f"Provider config: {provenance['provider_config_source']}")
+    executable = "yes" if payload["effective_executable"] else "no (advice only)"
+    console.print(f"Effective tier executable: {executable}")
     console.print("External provider/model call: no")
     console.print("Cost: unknown (CXO does not infer credits from tokens or route tier.)")
 

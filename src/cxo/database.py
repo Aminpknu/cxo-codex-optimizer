@@ -186,6 +186,15 @@ CREATE INDEX IF NOT EXISTS routing_decisions_project_class_idx
 ON routing_decisions(project_id, task_class, effective_tier, routing_decision_id DESC);
 """
 
+_SHA256_HEX = frozenset("0123456789abcdef")
+
+
+def _require_sha256(value: object) -> str:
+    """Reject accidental prompt text at the metadata persistence boundary."""
+    if not isinstance(value, str) or len(value) != 64 or not set(value) <= _SHA256_HEX:
+        raise ValueError("prompt_hash must be a lowercase SHA-256 hexadecimal digest")
+    return value
+
 
 @dataclass(frozen=True)
 class StageSummary:
@@ -385,6 +394,7 @@ def insert_local_run(db_path: Path, project: str, record: dict[str, object]) -> 
     """Persist metadata-only local execution telemetry; prompt and response are excluded."""
     with connect(db_path) as conn:
         project_id = _get_or_create_project(conn, project)
+        record = {**record, "prompt_hash": _require_sha256(record.get("prompt_hash"))}
         conn.execute(
             """INSERT OR IGNORE INTO local_runs(
                 project_id, run_key, provider, model, route_tier, route_confidence,
@@ -438,6 +448,7 @@ def record_routing_decision(db_path: Path, project: str, record: dict[str, objec
     """Persist advisory metadata only; callers supply a SHA-256, never prompt text."""
     with connect(db_path) as conn:
         project_id = _get_or_create_project(conn, project)
+        record = {**record, "prompt_hash": _require_sha256(record.get("prompt_hash"))}
         conn.execute(
             """INSERT OR IGNORE INTO routing_decisions(
                 decision_key, project_id, prompt_hash, task_class, baseline_tier,
@@ -493,7 +504,8 @@ def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, 
                       v.quality_gates_json
                FROM stages s JOIN projects p ON p.project_id=s.project_id
                LEFT JOIN runs r ON r.stage_id=s.stage_id
-               LEFT JOIN verification v ON v.stage_id=s.stage_id WHERE p.name=?""",
+               LEFT JOIN verification v ON v.stage_id=s.stage_id
+               WHERE p.name=? ORDER BY s.stage_id DESC""",
             (project,),
         ).fetchall()
         from cxo.routing import analyze_task
@@ -529,13 +541,18 @@ def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, 
                 (str(row["result_status"]), row["latency_seconds"]) for row in rows
             ]
         rows = conn.execute(
-            """SELECT effective_tier, outcome_status
+            """SELECT effective_tier, outcome_status, outcome_ref
                FROM routing_decisions JOIN projects USING(project_id)
                WHERE projects.name=? AND task_class=? AND outcome_status IS NOT NULL
                ORDER BY routing_decision_id DESC""",
             (project, task_class),
         ).fetchall()
         for row in rows:
+            # A route decision linked above to a captured stage records provenance for that
+            # decision, but the stage itself is already included as an outcome.  Counting it
+            # again could let one completed stage satisfy a conservative evidence threshold.
+            if str(row["outcome_ref"] or "").startswith("stage:"):
+                continue
             outcomes.setdefault(str(row["effective_tier"]), []).append(
                 (str(row["outcome_status"]), None)
             )

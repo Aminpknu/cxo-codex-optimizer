@@ -400,11 +400,19 @@ def adaptive_route(
         override = False
     if floor == "codex-sol" and adaptive != "codex-sol":
         override = False
+    effective = adaptive if override else baseline.tier
+    effective_available = availability.get(effective, {"available": False})
+    assert isinstance(effective_available, dict)
+    if not bool(effective_available["available"]):
+        reasons.append(
+            f"The effective normalized tier {effective} has no enabled configured provider; "
+            "this is advisory only, not an executable route."
+        )
     return {
         "task_class": category,
         "baseline_tier": baseline.tier,
         "adaptive_tier": adaptive,
-        "effective_tier": adaptive if override else baseline.tier,
+        "effective_tier": effective,
         "adaptive_applied": override,
         "evidence_sufficient": sufficient,
         "evidence": evidence,
@@ -414,6 +422,7 @@ def adaptive_route(
         "escalation_conditions": baseline.escalation_conditions,
         "provider_availability": availability,
         "adaptive_executable": executable,
+        "effective_executable": bool(effective_available["available"]),
         "policy_mode": mode,
         "policy_version": POLICY_VERSION,
     }

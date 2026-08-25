@@ -5,6 +5,7 @@ import subprocess
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from cxo.cli import app
@@ -257,3 +258,39 @@ def test_recent_failure_blocks_downroute_and_stats_remain_private(tmp_path: Path
     with connect(paths.db_path) as conn:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(routing_decisions)")}
     assert "prompt" not in columns and "prompt_hash" in columns
+
+
+def test_linked_stage_outcome_is_not_counted_twice(tmp_path: Path) -> None:
+    repo(tmp_path)
+    paths = ProjectPaths(tmp_path)
+    initialize_database(paths.db_path)
+    prompt = "Debug the failing repository test and explain the cause."
+    import_baseline(
+        paths.db_path,
+        StageBaseline(
+            project=tmp_path.name,
+            stage_id="D1",
+            objective=prompt,
+            status="PASS",
+            verification={"tests": "pytest"},
+            execution={"model": "luna"},
+        ),
+    )
+    record_routing_decision(paths.db_path, tmp_path.name, _routing_record("linked", "PASS"))
+    with connect(paths.db_path) as conn:
+        conn.execute(
+            "UPDATE routing_decisions SET prompt_hash=?, outcome_status=NULL WHERE decision_key=?",
+            (sha256(prompt.encode()).hexdigest(), "linked"),
+        )
+    evidence = routing_evidence(paths.db_path, tmp_path.name, "debugging")
+    assert evidence["total_outcomes"] == 1
+    assert evidence["by_tier"]["codex-luna"]["completed_outcomes"] == 1
+
+
+def test_routing_evidence_rejects_raw_prompt_instead_of_a_hash(tmp_path: Path) -> None:
+    paths = ProjectPaths(tmp_path)
+    initialize_database(paths.db_path)
+    record = _routing_record("raw-prompt", "PASS")
+    record["prompt_hash"] = "raw prompt text must never be stored"
+    with pytest.raises(ValueError, match="SHA-256"):
+        record_routing_decision(paths.db_path, tmp_path.name, record)
