@@ -89,6 +89,7 @@ def parse_exec_jsonl(path: Path) -> RunTelemetry:
         for field in (
             "input_tokens",
             "cached_input_tokens",
+            "cache_write_input_tokens",
             "output_tokens",
             "reasoning_output_tokens",
         ):

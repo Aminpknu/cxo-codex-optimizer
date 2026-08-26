@@ -14,7 +14,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 
 ## Current status
 
-**P5B explicit local Ollama execution.** The repository currently provides:
+**P7A controlled Codex tier benchmarks.** The repository currently provides:
 
 - local `.cxo/` project initialization
 - SQLite schema for projects, stages, runs, usage, decisions, failures, files, and procedures
@@ -69,6 +69,11 @@ cxo local configure --model qwen3:1.7b
 cxo local status --json
 cxo local run next-task.md
 cxo local history --limit 20
+cxo benchmark init tiny-case tiny-task.md --accept "python -m pytest tests/test_models.py"
+cxo benchmark model set codex-luna --model gpt-5.6-luna
+cxo benchmark run tiny-case --tier codex-luna --dry-run
+cxo benchmark results tiny-case --json
+cxo benchmark compare tiny-case
 
 # Fresh stage capture
 cxo capture begin M5 --objective "Implement the next verified stage"
@@ -178,6 +183,28 @@ shown so a future execution phase can make an informed choice.
 
 Exact monetary cost and weekly Codex-credit use remain unknown unless explicitly measured. CXO
 does not infer credits from tokens and does not claim routing or token savings equal credit savings.
+
+## Controlled Codex benchmarks (P7A)
+
+`cxo benchmark` is an explicit calibration tool, not a general `cxo run` command. A case freezes
+the prepared-prompt hash, starting commit, task class, PF2/raw condition, reasoning effort, and
+deterministic acceptance commands before any result exists. Prompts and raw Codex JSONL remain in
+private `.cxo/benchmarks/`; SQLite stores only hashes and compact metadata.
+
+Every requested model run uses a detached disposable Git worktree outside the main worktree, checks
+the frozen commit, runs fresh `codex exec --json --ephemeral` with `workspace-write`, captures
+telemetry and acceptance, then asks Git to remove that exact worktree. Failed cleanup reports the
+retained path. The main tree must be clean and is never used for benchmark edits.
+
+Concrete models are unavailable until explicitly configured with `cxo benchmark model set`. The
+mapping has metadata only and no credentials. `--dry-run` validates mapping, frozen case, worktree
+plan, effort, and acceptance commands with zero model call and zero persistent result. A real run
+may consume Codex allowance or credits.
+
+Failures remain visible but are excluded from cheapest-success proxies. Tokens are only a work
+proxy—never converted into credits or an automatic winner. Project-scoped benchmark PASS/FAIL data
+feeds P6A routing statistics by task class and tier; P6A remains shadow mode with its safety floors.
+Comparative evidence remains insufficient until at least three successful comparable outcomes exist.
 
 ## Architecture direction
 

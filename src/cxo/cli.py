@@ -14,10 +14,20 @@ from rich.table import Table
 from cxo import __version__
 from cxo.app_server import AppServerClient, AppServerError
 from cxo.capture import begin_capture, finish_capture, safe_stage_name
+from cxo.benchmark import (
+    BENCHMARK_POLICY_VERSION,
+    BenchmarkError,
+    freeze_case_prompt,
+    load_model_mappings,
+    run_case,
+    set_model_mapping,
+)
 from cxo.config import ProjectPaths, default_config_text, routing_mode
 from cxo.database import (
     compare_stage_details,
+    benchmark_results,
     counts,
+    create_benchmark_case,
     get_local_runs,
     get_procedures,
     get_stage_baseline,
@@ -28,6 +38,8 @@ from cxo.database import (
     import_run_telemetry,
     initialize_database,
     insert_local_run,
+    insert_benchmark_run,
+    get_benchmark_case,
     record_routing_decision,
     routing_evidence,
     routing_stats,
@@ -77,12 +89,16 @@ telemetry_app = typer.Typer(help="Import and view measured Codex exec telemetry"
 stage_app = typer.Typer(help="Inspect one stored CXO stage")
 local_app = typer.Typer(help="Explicit, local-only non-coding Ollama execution")
 routing_app = typer.Typer(help="Evidence-aware advisory routing inspection")
+benchmark_app = typer.Typer(help="Explicit isolated Codex tier benchmark calibration")
+benchmark_model_app = typer.Typer(help="Credential-free concrete Codex model mappings")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(capture_app, name="capture")
 app.add_typer(telemetry_app, name="telemetry")
 app.add_typer(stage_app, name="stage")
 app.add_typer(local_app, name="local")
 app.add_typer(routing_app, name="routing")
+app.add_typer(benchmark_app, name="benchmark")
+benchmark_app.add_typer(benchmark_model_app, name="model")
 console = Console()
 
 
@@ -147,6 +163,8 @@ def init(
         paths.prompts_dir,
         paths.reports_dir,
         paths.baseline_dir,
+        paths.benchmark_cases_dir,
+        paths.benchmark_artifacts_dir,
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -1259,6 +1277,272 @@ def local_history(
             f"{row['created_at']} {row['result_status']} {row['provider']}/{row['model']} "
             f"prompt={row['input_tokens'] or 'unknown'} output={row['output_tokens'] or 'unknown'}"
         )
+
+
+def _benchmark_payload(
+    case: dict[str, object], results: list[dict[str, object]]
+) -> dict[str, object]:
+    """Summarize isolated evidence without converting token proxies to credits."""
+    tiers: dict[str, dict[str, object]] = {}
+
+    def count(summary: dict[str, object], key: str) -> int:
+        value = summary[key]
+        return value if isinstance(value, int) else 0
+
+    for row in results:
+        tier = str(row["tier"])
+        summary = tiers.setdefault(
+            tier,
+            {
+                "attempts": 0,
+                "model_attempts": 0,
+                "successes": 0,
+                "failures": 0,
+                "infrastructure_errors": 0,
+                "runs": [],
+            },
+        )
+        summary["attempts"] = count(summary, "attempts") + 1
+        model_evidence = bool(row.get("model_run_evidence", False))
+        if not model_evidence:
+            summary["infrastructure_errors"] = count(summary, "infrastructure_errors") + 1
+        else:
+            summary["model_attempts"] = count(summary, "model_attempts") + 1
+        if model_evidence and row["status"] == "PASS":
+            summary["successes"] = count(summary, "successes") + 1
+        elif model_evidence and row["status"] in {"FAIL", "TIMEOUT"}:
+            summary["failures"] = count(summary, "failures") + 1
+        cast_runs = summary["runs"]
+        assert isinstance(cast_runs, list)
+        cast_runs.append(row)
+    for summary in tiers.values():
+        runs = summary["runs"]
+        assert isinstance(runs, list)
+        successful = [row for row in runs if isinstance(row, dict) and row["status"] == "PASS"]
+        summary["success_rate"] = (
+            count(summary, "successes") / count(summary, "model_attempts")
+            if count(summary, "model_attempts")
+            else None
+        )
+        summary["successful_runs"] = successful
+        summary.pop("runs")
+    successful_tiers = [
+        (tier, summary) for tier, summary in tiers.items() if count(summary, "successes") > 0
+    ]
+    sufficient = sum(count(summary, "successes") for _, summary in successful_tiers) >= 3
+    return {
+        "case": case,
+        "runs": results,
+        "by_tier": tiers,
+        "credits": None,
+        "selection": {
+            "winner": None,
+            "reason": (
+                "Comparative evidence is insufficient; at least three successful comparable outcomes are required."
+                if not sufficient or len(successful_tiers) < 2
+                else "Successful tiers are shown with token/work proxies only; CXO does not declare a credit winner."
+            ),
+            "strong_evidence": sufficient and len(successful_tiers) >= 2,
+        },
+    }
+
+
+@benchmark_model_app.command("set")
+def benchmark_model_set(
+    tier: str = typer.Argument(..., help="codex-luna, codex-terra, or codex-sol"),
+    model: str = typer.Option(..., "--model", help="Explicit concrete Codex model ID"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+) -> None:
+    """Configure metadata only; this never reads credentials or calls Codex."""
+    root = _resolve_root(path)
+    try:
+        set_model_mapping(ProjectPaths(root).benchmark_models_path, tier, model)
+    except BenchmarkError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"Configured benchmark mapping: {tier} -> {model}")
+
+
+@benchmark_app.command("init")
+def benchmark_init(
+    case_id: str = typer.Argument(..., help="Stable benchmark case identifier"),
+    prompt_file: Path = typer.Argument(..., exists=True, dir_okay=False, help="UTF-8 task prompt"),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    task_class_value: str = typer.Option("bounded-coding", "--task-class"),
+    pf2: bool = typer.Option(False, "--pf2", help="Freeze PF2-prepared prompt before any run"),
+    accept: list[str] = typer.Option(
+        [], "--accept", help="Repeat deterministic acceptance command"
+    ),
+    timeout_seconds: int = typer.Option(600, "--timeout-seconds", min=1),
+    allowed_file: list[str] = typer.Option(
+        [], "--allowed-file", help="Optional repeatable changed-file glob"
+    ),
+    effort: str = typer.Option("medium", "--effort", help="low, medium, or high"),
+) -> None:
+    """Freeze a private benchmark task, start commit, acceptance, and effort."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    if not paths.db_path.exists():
+        raise typer.BadParameter("CXO is not initialized. Run `cxo init` first.")
+    if effort not in {"low", "medium", "high"}:
+        raise typer.BadParameter("effort must be low, medium, or high")
+    if not accept:
+        raise typer.BadParameter("At least one --accept deterministic command is required")
+    try:
+        state = collect_git_state(root)
+    except GitError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if state.dirty or state.commit is None:
+        raise typer.BadParameter("A clean repository with a starting commit is required")
+    raw_prompt = prompt_file.read_text(encoding="utf-8")
+    prepared_prompt = raw_prompt
+    if pf2:
+        records = get_stage_baselines(paths.db_path, root.name)
+        prepared_prompt = render_preflight(
+            raw_prompt,
+            state,
+            rank_stages(raw_prompt, records, top_k=3),
+            rank_procedures(raw_prompt, get_procedures(paths.db_path, root.name)),
+        )
+    try:
+        stored_prompt = freeze_case_prompt(paths, case_id, prepared_prompt)
+        case = create_benchmark_case(
+            paths.db_path,
+            root.name,
+            {
+                "case_id": case_id,
+                "prompt_hash": sha256(prepared_prompt.encode("utf-8")).hexdigest(),
+                "prompt_path": str(stored_prompt.resolve()),
+                "starting_commit": state.commit,
+                "task_class": task_class_value,
+                "pf2_enabled": pf2,
+                "acceptance_commands": accept,
+                "timeout_seconds": timeout_seconds,
+                "allowed_files": allowed_file,
+                "reasoning_effort": effort,
+                "policy_version": BENCHMARK_POLICY_VERSION,
+            },
+        )
+    except (BenchmarkError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"Frozen benchmark case: {case['case_id']}")
+    console.print(f"Starting commit: {case['starting_commit']}")
+    console.print(f"Prompt hash: {case['prompt_hash']}")
+    console.print(f"Condition: {'PF2' if case['pf2_enabled'] else 'raw task only'}")
+
+
+@benchmark_app.command("show")
+def benchmark_show(
+    case_id: str = typer.Argument(...),
+    path: Path = typer.Option(Path("."), "--project"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show frozen case metadata, never the private prompt text."""
+    root = _resolve_root(path)
+    case = get_benchmark_case(ProjectPaths(root).db_path, root.name, case_id)
+    if case is None:
+        raise typer.BadParameter(f"No benchmark case found for this project: {case_id}")
+    if json_output:
+        typer.echo(json.dumps(case, indent=2))
+        return
+    for key, value in case.items():
+        console.print(f"{key}: {value}")
+
+
+@benchmark_app.command("run")
+def benchmark_run(
+    case_id: str = typer.Argument(...),
+    tier: str = typer.Option(..., "--tier", help="codex-luna, codex-terra, or codex-sol"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate plan without a model or persistent result"
+    ),
+    path: Path = typer.Option(Path("."), "--project"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Explicitly execute one fresh ephemeral Codex benchmark tier in isolation."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    case = get_benchmark_case(paths.db_path, root.name, case_id)
+    if case is None:
+        raise typer.BadParameter(f"No benchmark case found for this project: {case_id}")
+    model = load_model_mappings(paths.benchmark_models_path).get(tier)
+    if model is None:
+        raise typer.BadParameter(f"Tier {tier} is unavailable; set an explicit model mapping first")
+    try:
+        payload = run_case(root, paths, case, tier, model, dry_run=dry_run)
+    except (BenchmarkError, GitError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if not dry_run:
+        insert_benchmark_run(paths.db_path, root.name, case_id, payload)
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(f"Benchmark {'dry run' if dry_run else 'run'}: {case_id} / {tier}")
+    console.print(f"Frozen starting commit: {payload['starting_commit']}")
+    console.print(f"Model/effort: {model}/{payload['reasoning_effort']}")
+    console.print(f"External model call: {'no' if dry_run else 'yes'}")
+    console.print(f"Status: {payload.get('status', 'planned')}")
+    console.print(f"Cleanup: {payload.get('cleanup_status', 'not started')}")
+
+
+@benchmark_app.command("results")
+def benchmark_results_command(
+    case_id: str = typer.Argument(...),
+    path: Path = typer.Option(Path("."), "--project"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List stored compact run evidence for one frozen case."""
+    root = _resolve_root(path)
+    case = get_benchmark_case(ProjectPaths(root).db_path, root.name, case_id)
+    if case is None:
+        raise typer.BadParameter(f"No benchmark case found for this project: {case_id}")
+    payload = {
+        "case": case,
+        "runs": benchmark_results(ProjectPaths(root).db_path, root.name, case_id),
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(f"Benchmark results: {case_id}")
+    for run in payload["runs"]:
+        assert isinstance(run, dict)
+        console.print(
+            f"{run['run_id']} {run['tier']} {run['status']} duration={run['duration_seconds']}"
+        )
+
+
+@benchmark_app.command("compare")
+def benchmark_compare(
+    case_id: str = typer.Argument(...),
+    path: Path = typer.Option(Path("."), "--project"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare attempts while excluding failed runs from successful-tier evidence."""
+    root = _resolve_root(path)
+    case = get_benchmark_case(ProjectPaths(root).db_path, root.name, case_id)
+    if case is None:
+        raise typer.BadParameter(f"No benchmark case found for this project: {case_id}")
+    payload = _benchmark_payload(
+        case, benchmark_results(ProjectPaths(root).db_path, root.name, case_id)
+    )
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(
+        f"Benchmark comparison: {case_id} ({'PF2' if case['pf2_enabled'] else 'raw task'})"
+    )
+    by_tier = payload["by_tier"]
+    assert isinstance(by_tier, dict)
+    for name, summary in by_tier.items():
+        assert isinstance(summary, dict)
+        console.print(
+            f"{name}: attempts={summary['attempts']} model_attempts={summary['model_attempts']} "
+            f"PASS={summary['successes']} FAIL={summary['failures']} "
+            f"infrastructure={summary['infrastructure_errors']} rate={summary['success_rate']}"
+        )
+    selection = payload["selection"]
+    assert isinstance(selection, dict)
+    console.print(selection["reason"])
+    console.print("Credits: unknown; token/work proxies never establish credit savings.")
 
 
 @app.command()

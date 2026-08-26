@@ -184,6 +184,55 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
 );
 CREATE INDEX IF NOT EXISTS routing_decisions_project_class_idx
 ON routing_decisions(project_id, task_class, effective_tier, routing_decision_id DESC);
+
+CREATE TABLE IF NOT EXISTS benchmark_cases (
+    benchmark_case_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    case_key TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    prompt_path TEXT NOT NULL,
+    starting_commit TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    pf2_enabled INTEGER NOT NULL DEFAULT 0,
+    acceptance_json TEXT NOT NULL DEFAULT '[]',
+    timeout_seconds INTEGER NOT NULL,
+    allowed_files_json TEXT NOT NULL DEFAULT '[]',
+    reasoning_effort TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, case_key),
+    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS benchmark_runs (
+    benchmark_run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_key TEXT NOT NULL UNIQUE,
+    benchmark_case_id INTEGER NOT NULL,
+    normalized_tier TEXT NOT NULL,
+    configured_model TEXT NOT NULL,
+    actual_model TEXT,
+    reasoning_effort TEXT NOT NULL,
+    status TEXT NOT NULL,
+    duration_seconds REAL,
+    process_exit_code INTEGER,
+    event_count INTEGER,
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    cache_write_input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_output_tokens INTEGER,
+    acceptance_json TEXT NOT NULL DEFAULT '[]',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    diff_stat TEXT,
+    cleanup_status TEXT NOT NULL,
+    retained_worktree_path TEXT,
+    external_call_occurred INTEGER NOT NULL DEFAULT 1,
+    credits REAL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(benchmark_case_id) REFERENCES benchmark_cases(benchmark_case_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS benchmark_runs_case_tier_idx
+ON benchmark_runs(benchmark_case_id, normalized_tier, benchmark_run_id DESC);
 """
 
 _SHA256_HEX = frozenset("0123456789abcdef")
@@ -556,6 +605,22 @@ def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, 
             outcomes.setdefault(str(row["effective_tier"]), []).append(
                 (str(row["outcome_status"]), None)
             )
+        benchmark_rows = conn.execute(
+            """SELECT br.normalized_tier, br.status, br.duration_seconds, br.actual_model,
+                      br.event_count
+               FROM benchmark_runs br
+               JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
+               JOIN projects p ON p.project_id=bc.project_id
+               WHERE p.name=? AND bc.task_class=? ORDER BY br.benchmark_run_id DESC""",
+            (project, task_class),
+        ).fetchall()
+        for row in benchmark_rows:
+            # Benchmark PASS already means deterministic acceptance passed.  It is separate
+            # evidence from captured stages, preserving case/run provenance in its own tables.
+            if row["actual_model"] is not None or int(row["event_count"] or 0) > 0:
+                outcomes.setdefault(str(row["normalized_tier"]), []).append(
+                    (str(row["status"]), row["duration_seconds"])
+                )
     by_tier: dict[str, dict[str, object]] = {}
     for tier, values in sorted(outcomes.items()):
         success = sum(status in {"PASS", "ACCEPT"} for status, _ in values)
@@ -585,7 +650,7 @@ def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, 
             if isinstance(item["completed_outcomes"], int)
         ),
         "by_tier": by_tier,
-        "provenance": ["local-run telemetry", "linked route outcomes"],
+        "provenance": ["local-run telemetry", "linked route outcomes", "benchmark runs"],
     }
 
 
@@ -634,6 +699,195 @@ def routing_stats(db_path: Path, project: str) -> dict[str, object]:
         "tokens": {"local_model_tokens": local_tokens, "codex_tokens": codex_tokens},
         "credits": None,
         "external_call_occurred": False,
+    }
+
+
+def create_benchmark_case(
+    db_path: Path, project: str, record: dict[str, object]
+) -> dict[str, object]:
+    """Insert a frozen, metadata-only benchmark case; prompt content stays on disk."""
+    required = ("case_id", "prompt_hash", "prompt_path", "starting_commit", "task_class")
+    if any(not record.get(key) for key in required):
+        raise ValueError("benchmark case is missing required frozen metadata")
+    frozen_hash = _require_sha256(record["prompt_hash"])
+    with connect(db_path) as conn:
+        project_id = _get_or_create_project(conn, project)
+        existing = conn.execute(
+            "SELECT * FROM benchmark_cases WHERE project_id=? AND case_key=?",
+            (project_id, record["case_id"]),
+        ).fetchone()
+        if existing is not None:
+            proposed = {
+                "prompt_hash": frozen_hash,
+                "starting_commit": record["starting_commit"],
+                "task_class": record["task_class"],
+                "pf2_enabled": int(bool(record.get("pf2_enabled", False))),
+                "acceptance_json": json.dumps(
+                    record.get("acceptance_commands", []), sort_keys=True
+                ),
+                "reasoning_effort": record.get("reasoning_effort", "medium"),
+            }
+            current = {key: existing[key] for key in proposed}
+            if current != proposed:
+                raise ValueError("benchmark case already exists with different frozen metadata")
+            return _benchmark_case_from_row(existing, project)
+        timeout_value = record.get("timeout_seconds", 600)
+        if not isinstance(timeout_value, int):
+            raise ValueError("benchmark timeout must be an integer")
+        conn.execute(
+            """INSERT INTO benchmark_cases(
+                project_id, case_key, prompt_hash, prompt_path, starting_commit, task_class,
+                pf2_enabled, acceptance_json, timeout_seconds, allowed_files_json,
+                reasoning_effort, policy_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                project_id,
+                record["case_id"],
+                frozen_hash,
+                record["prompt_path"],
+                record["starting_commit"],
+                record["task_class"],
+                int(bool(record.get("pf2_enabled"))),
+                json.dumps(record.get("acceptance_commands", []), sort_keys=True),
+                timeout_value,
+                json.dumps(record.get("allowed_files", []), sort_keys=True),
+                record.get("reasoning_effort", "medium"),
+                record.get("policy_version", "P7A"),
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM benchmark_cases WHERE project_id=? AND case_key=?",
+            (project_id, record["case_id"]),
+        ).fetchone()
+        assert row is not None
+        return _benchmark_case_from_row(row, project)
+
+
+def _benchmark_case_from_row(row: sqlite3.Row, project: str) -> dict[str, object]:
+    return {
+        "case_id": row["case_key"],
+        "project": project,
+        "prompt_hash": row["prompt_hash"],
+        "prompt_path": row["prompt_path"],
+        "starting_commit": row["starting_commit"],
+        "task_class": row["task_class"],
+        "pf2_enabled": bool(row["pf2_enabled"]),
+        "acceptance_commands": json.loads(str(row["acceptance_json"])),
+        "timeout_seconds": row["timeout_seconds"],
+        "allowed_files": json.loads(str(row["allowed_files_json"])),
+        "reasoning_effort": row["reasoning_effort"],
+        "policy_version": row["policy_version"],
+        "created_at": row["created_at"],
+    }
+
+
+def get_benchmark_case(db_path: Path, project: str, case_id: str) -> dict[str, object] | None:
+    if not db_path.exists():
+        return None
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT bc.* FROM benchmark_cases bc JOIN projects p ON p.project_id=bc.project_id
+               WHERE p.name=? AND bc.case_key=?""",
+            (project, case_id),
+        ).fetchone()
+    return _benchmark_case_from_row(row, project) if row is not None else None
+
+
+def insert_benchmark_run(
+    db_path: Path, project: str, case_id: str, record: dict[str, object]
+) -> None:
+    """Persist concise benchmark evidence; raw prompts/transcripts are intentionally absent."""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT bc.benchmark_case_id FROM benchmark_cases bc JOIN projects p ON p.project_id=bc.project_id
+               WHERE p.name=? AND bc.case_key=?""",
+            (project, case_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown benchmark case: {case_id}")
+        conn.execute(
+            """INSERT OR IGNORE INTO benchmark_runs(
+                run_key, benchmark_case_id, normalized_tier, configured_model, actual_model,
+                reasoning_effort, status, duration_seconds, process_exit_code, event_count,
+                input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens,
+                reasoning_output_tokens, acceptance_json, changed_files_json, diff_stat,
+                cleanup_status, retained_worktree_path, external_call_occurred, credits
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
+            (
+                record["run_id"],
+                int(row["benchmark_case_id"]),
+                record["tier"],
+                record["configured_model"],
+                record.get("actual_model"),
+                record["reasoning_effort"],
+                record["status"],
+                record.get("duration_seconds"),
+                record.get("process_exit_code"),
+                record.get("event_count"),
+                record.get("input_tokens"),
+                record.get("cached_input_tokens"),
+                record.get("cache_write_input_tokens"),
+                record.get("output_tokens"),
+                record.get("reasoning_output_tokens"),
+                json.dumps(record.get("acceptance", []), sort_keys=True),
+                json.dumps(record.get("changed_files", []), sort_keys=True),
+                record.get("diff_stat"),
+                record["cleanup_status"],
+                record.get("retained_worktree_path"),
+                int(bool(record.get("external_call_occurred", True))),
+            ),
+        )
+
+
+def benchmark_results(db_path: Path, project: str, case_id: str) -> list[dict[str, object]]:
+    if not db_path.exists():
+        return []
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT br.* FROM benchmark_runs br JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
+               JOIN projects p ON p.project_id=bc.project_id WHERE p.name=? AND bc.case_key=?
+               ORDER BY br.benchmark_run_id""",
+            (project, case_id),
+        ).fetchall()
+    return [_benchmark_run_from_row(row) for row in rows]
+
+
+def _benchmark_run_from_row(row: sqlite3.Row) -> dict[str, object]:
+    event_count = int(row["event_count"] or 0)
+    actual_model = row["actual_model"]
+    model_run_evidence = event_count > 0 or actual_model is not None
+    stored_status = str(row["status"])
+    status = (
+        "CLI_ERROR"
+        if not model_run_evidence and stored_status in {"FAIL", "ERROR"}
+        else stored_status
+    )
+    return {
+        "run_id": row["run_key"],
+        "tier": row["normalized_tier"],
+        "configured_model": row["configured_model"],
+        "actual_model": actual_model,
+        "reasoning_effort": row["reasoning_effort"],
+        "status": status,
+        "stored_status": stored_status,
+        "duration_seconds": row["duration_seconds"],
+        "process_exit_code": row["process_exit_code"],
+        "event_count": event_count,
+        "model_run_evidence": model_run_evidence,
+        "input_tokens": row["input_tokens"],
+        "cached_input_tokens": row["cached_input_tokens"],
+        "cache_write_input_tokens": row["cache_write_input_tokens"],
+        "output_tokens": row["output_tokens"],
+        "reasoning_output_tokens": row["reasoning_output_tokens"],
+        "credits": row["credits"],
+        "acceptance": json.loads(str(row["acceptance_json"])),
+        "changed_files": json.loads(str(row["changed_files_json"])),
+        "changed_file_count": len(json.loads(str(row["changed_files_json"]))),
+        "diff_stat": row["diff_stat"],
+        "cleanup_status": row["cleanup_status"],
+        "retained_worktree_path": row["retained_worktree_path"],
+        "external_call_occurred": bool(row["external_call_occurred"]),
+        "created_at": row["created_at"],
     }
 
 

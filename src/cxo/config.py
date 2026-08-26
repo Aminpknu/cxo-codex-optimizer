@@ -59,6 +59,23 @@ class ProjectPaths:
     def baseline_dir(self) -> Path:
         return self.cxo_dir / "baseline"
 
+    @property
+    def benchmarks_dir(self) -> Path:
+        """Private benchmark cases, artifacts, and model metadata."""
+        return self.cxo_dir / "benchmarks"
+
+    @property
+    def benchmark_cases_dir(self) -> Path:
+        return self.benchmarks_dir / "cases"
+
+    @property
+    def benchmark_artifacts_dir(self) -> Path:
+        return self.benchmarks_dir / "artifacts"
+
+    @property
+    def benchmark_models_path(self) -> Path:
+        return self.benchmarks_dir / "models.json"
+
 
 def default_config_text(project_name: str) -> str:
     return f'''project_name = "{project_name}"

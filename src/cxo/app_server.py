@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import queue
-import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
+
+from cxo.codex_launcher import CodexLaunchError, codex_command, resolve_codex_executable
 
 DEFAULT_APP_SERVER_TIMEOUT_SECONDS = 15.0
 
@@ -118,12 +119,15 @@ class AppServerClient:
             self._initialize()
             return self
 
-        executable = self.command[0] if self.command else shutil.which("codex")
+        executable = self.command[0] if self.command else resolve_codex_executable()
         if executable is None:
             raise AppServerError(
                 "Codex is not installed or is not available on PATH; cannot read account usage."
             )
-        command = list(self.command) if self.command else [executable, "app-server"]
+        try:
+            command = list(self.command) if self.command else codex_command(["app-server"])
+        except CodexLaunchError as exc:
+            raise AppServerError("Unable to start the local Codex App Server.") from exc
         self._start_with_one_timeout_retry(command)
         return self
 

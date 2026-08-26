@@ -131,7 +131,7 @@ def test_non_timeout_initialization_failure_is_not_retried_and_is_cleaned_up() -
 
 
 def test_client_reports_missing_codex(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("cxo.app_server.shutil.which", lambda _: None)
+    monkeypatch.setattr("cxo.app_server.resolve_codex_executable", lambda: None)
 
     with pytest.raises(AppServerError, match="not installed"):
         with AppServerClient():
