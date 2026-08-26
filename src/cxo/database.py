@@ -250,6 +250,19 @@ CREATE TABLE IF NOT EXISTS benchmark_revalidations (
 );
 CREATE INDEX IF NOT EXISTS benchmark_revalidations_run_idx
 ON benchmark_revalidations(benchmark_run_id, benchmark_revalidation_id DESC);
+
+CREATE TABLE IF NOT EXISTS learning_snapshots (
+    learning_snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    policy_version TEXT NOT NULL,
+    evidence_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, policy_version, evidence_hash),
+    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS learning_snapshots_project_idx
+ON learning_snapshots(project_id, learning_snapshot_id DESC);
 """
 
 _SHA256_HEX = frozenset("0123456789abcdef")

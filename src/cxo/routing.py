@@ -437,12 +437,19 @@ def route_payload(
     models: list[ProviderModel] | None = None,
     evidence: dict[str, object] | None = None,
     mode: str = "shadow",
+    learned: dict[str, object] | None = None,
 ) -> dict[str, object]:
     signals = analyze_task(prompt, records)
     baseline = recommend(signals)
     adaptive = adaptive_route(
         signals, baseline, evidence or {"by_tier": {}, "total_outcomes": 0}, models or [], mode
     )
+    learned_preference = learned or {
+        "preferred_tier": None,
+        "confidence": "insufficient",
+        "advisory_only": True,
+        "effective_route_changed": False,
+    }
     return {
         "signals": signals.to_dict(),
         "task_class": adaptive["task_class"],
@@ -451,6 +458,7 @@ def route_payload(
         "recommendation": baseline.to_dict(),
         "baseline_recommendation": baseline.to_dict(),
         **adaptive,
+        "learned_preference": learned_preference,
         "provenance": {
             "project": Path(git.root).name,
             "branch": git.branch,

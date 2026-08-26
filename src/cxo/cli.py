@@ -62,6 +62,13 @@ from cxo.doctor import acquire_doctor_checks, doctor_ok
 from cxo.exec_telemetry import TelemetryParseError, parse_exec_jsonl
 from cxo.git_state import GitError, collect_git_state, ensure_local_exclude, find_repo_root
 from cxo.handoff import write_handoff
+from cxo.learning import (
+    build_learning,
+    latest_learning,
+    learned_preference,
+    learning_history,
+    refresh_learning,
+)
 from cxo.local_execution import refusal, run_local, selected_ollama
 from cxo.models import RunTelemetry, StageBaseline, StageStatus
 from cxo.ollama_adapter import OllamaAdapter, OllamaError
@@ -94,6 +101,7 @@ local_app = typer.Typer(help="Explicit, local-only non-coding Ollama execution")
 routing_app = typer.Typer(help="Evidence-aware advisory routing inspection")
 benchmark_app = typer.Typer(help="Explicit isolated Codex tier benchmark calibration")
 benchmark_model_app = typer.Typer(help="Credential-free concrete Codex model mappings")
+learning_app = typer.Typer(help="Deterministic advisory learning from verified outcomes")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(capture_app, name="capture")
 app.add_typer(telemetry_app, name="telemetry")
@@ -102,6 +110,7 @@ app.add_typer(local_app, name="local")
 app.add_typer(routing_app, name="routing")
 app.add_typer(benchmark_app, name="benchmark")
 benchmark_app.add_typer(benchmark_model_app, name="model")
+app.add_typer(learning_app, name="learning")
 console = Console()
 
 
@@ -941,6 +950,23 @@ def _render_route_text(payload: dict[str, object]) -> None:
     console.print(f"Safety floor: {payload['safety_floor']}")
     console.print(f"Evidence sufficient: {'yes' if payload['evidence_sufficient'] else 'no'}")
     console.print(f"Evidence outcomes: {evidence['total_outcomes']}")
+    learned = payload.get("learned_preference")
+    if isinstance(learned, dict):
+        console.print("Learned evidence (advisory only):")
+        console.print(
+            f"  preferred={learned.get('preferred_tier') or 'none'} "
+            f"confidence={learned.get('confidence', 'insufficient')}"
+        )
+        matched = learned.get("matched", {})
+        if isinstance(matched, dict):
+            for comparison in matched.values():
+                if not isinstance(comparison, dict):
+                    continue
+                console.print(
+                    f"  matched cases={comparison.get('matched_cases')} "
+                    f"measured work proxy={comparison.get('aggregate_work_proxy')}"
+                )
+        console.print("  Routing effect: effective route unchanged.")
     # Preserve this established label for P5A text consumers.
     console.print(f"Recommended tier: {recommendation['tier']}")
     console.print(f"Confidence: {payload['confidence']}")
@@ -967,6 +993,70 @@ def _render_route_text(payload: dict[str, object]) -> None:
     console.print(f"Effective tier executable: {executable}")
     console.print("External provider/model call: no")
     console.print("Cost: unknown (CXO does not infer credits from tokens or route tier.)")
+
+
+@learning_app.command("refresh")
+def learning_refresh_command(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Recompute compact verified-outcome learning without any external call."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    payload = refresh_learning(paths.db_path, root.name, dry_run=dry_run)
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(f"Learning refresh: {'dry run' if dry_run else 'complete'}")
+    console.print(f"Snapshots persisted: {'yes' if payload['persisted'] else 'no'}")
+    console.print("External provider/model call: no")
+
+
+@learning_app.command("show")
+def learning_show_command(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    task_class_value: str | None = typer.Option(None, "--task-class"),
+    effort: str | None = typer.Option(None, "--effort"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show the latest project-scoped learned profiles."""
+    root = _resolve_root(path)
+    snapshot = latest_learning(ProjectPaths(root).db_path, root.name)
+    raw_profiles = [] if snapshot is None else snapshot.get("profiles", [])
+    profiles = raw_profiles if isinstance(raw_profiles, list) else []
+    profiles = [item for item in profiles if isinstance(item, dict) and
+                (task_class_value is None or item.get("task_class") == task_class_value) and
+                (effort is None or item.get("reasoning_effort") == effort)]
+    payload = {"project": root.name, "profiles": profiles, "external_call_occurred": False}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    for profile in profiles:
+        console.print(
+            f"{profile['task_class']} / {profile['reasoning_effort']}: "
+            f"{profile['preferred_tier'] or 'no preference'} ({profile['confidence']})"
+        )
+
+
+@learning_app.command("history")
+def learning_history_command(
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    limit: int = typer.Option(10, "--limit", min=1),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show compact, append-only learning snapshot provenance."""
+    root = _resolve_root(path)
+    payload = {"project": root.name, "snapshots": learning_history(ProjectPaths(root).db_path, root.name, limit),
+               "external_call_occurred": False}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    snapshots = payload["snapshots"]
+    assert isinstance(snapshots, list)
+    for snapshot in snapshots:
+        assert isinstance(snapshot, dict)
+        console.print(f"{snapshot['created_at']} {snapshot['policy_version']} {snapshot['evidence_hash']}")
 
 
 @routing_app.command("stats")
@@ -1476,6 +1566,10 @@ def benchmark_run(
         raise typer.BadParameter(str(exc)) from exc
     if not dry_run:
         insert_benchmark_run(paths.db_path, root.name, case_id, payload)
+        try:
+            refresh_learning(paths.db_path, root.name)
+        except Exception as exc:  # pragma: no cover - post-persistence fail-safe
+            console.print(f"[yellow]Warning: learning refresh failed: {exc}[/yellow]")
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
         return
@@ -1535,6 +1629,10 @@ def benchmark_revalidate(
     except (BenchmarkError, GitError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     insert_benchmark_revalidation(paths.db_path, root.name, case_id, result)
+    try:
+        refresh_learning(paths.db_path, root.name)
+    except Exception as exc:  # pragma: no cover - post-persistence fail-safe
+        console.print(f"[yellow]Warning: learning refresh failed: {exc}[/yellow]")
     updated = get_benchmark_run(paths.db_path, root.name, case_id, run_id)
     assert updated is not None
     payload = {
@@ -1611,8 +1709,19 @@ def route(
     models, source, error = load_registry(paths.providers_path)
     signals = analyze_task(prompt, records)
     evidence = routing_evidence(paths.db_path, root.name, task_class(signals))
+    # Fresh advisory evidence is available even before the first explicit persisted refresh.
+    snapshot = latest_learning(paths.db_path, root.name) or build_learning(paths.db_path, root.name)
+    learned = learned_preference(snapshot, task_class(signals), None)
     payload = route_payload(
-        prompt, records, state, source, error, models, evidence, routing_mode(paths.config_path)
+        prompt,
+        records,
+        state,
+        source,
+        error,
+        models,
+        evidence,
+        routing_mode(paths.config_path),
+        learned,
     )
     if paths.db_path.exists():
         record_routing_decision(
@@ -1738,6 +1847,10 @@ def capture_finish(
     write_handoff(record, destination)
     latest = paths.handoffs_dir / "latest.md"
     write_handoff(record, latest)
+    try:
+        refresh_learning(paths.db_path, root.name)
+    except Exception as exc:  # capture is already safely persisted
+        console.print(f"[yellow]Warning: learning refresh failed: {exc}[/yellow]")
     console.print(f"[green]Captured CXO stage[/green] {record.stage_id} ({record.status})")
     console.print(f"Changed files: {record.changed_files_count}")
     console.print(f"Handoff: {latest}")
