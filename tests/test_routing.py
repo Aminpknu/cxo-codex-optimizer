@@ -12,8 +12,11 @@ from cxo.cli import app
 from cxo.config import ProjectPaths
 from cxo.database import (
     connect,
+    create_benchmark_case,
     import_baseline,
     initialize_database,
+    insert_benchmark_revalidation,
+    insert_benchmark_run,
     record_routing_decision,
     routing_evidence,
     routing_stats,
@@ -285,6 +288,64 @@ def test_linked_stage_outcome_is_not_counted_twice(tmp_path: Path) -> None:
     evidence = routing_evidence(paths.db_path, tmp_path.name, "debugging")
     assert evidence["total_outcomes"] == 1
     assert evidence["by_tier"]["codex-luna"]["completed_outcomes"] == 1
+
+
+def test_routing_uses_successful_benchmark_revalidation_not_raw_failure(tmp_path: Path) -> None:
+    paths = ProjectPaths(tmp_path)
+    initialize_database(paths.db_path)
+    create_benchmark_case(
+        paths.db_path,
+        tmp_path.name,
+        {
+            "case_id": "CASE2",
+            "prompt_hash": "a" * 64,
+            "prompt_path": str(tmp_path / "prompt.txt"),
+            "starting_commit": "b" * 40,
+            "task_class": "bounded-coding",
+            "acceptance_commands": ["python -m pytest"],
+            "timeout_seconds": 10,
+            "reasoning_effort": "medium",
+        },
+    )
+    record = {
+        "run_id": "luna-model-turn",
+        "tier": "codex-luna",
+        "configured_model": "gpt-5.6-luna",
+        "actual_model": "gpt-5.6-luna",
+        "reasoning_effort": "medium",
+        "status": "FAIL",
+        "duration_seconds": 1.0,
+        "process_exit_code": 0,
+        "event_count": 1,
+        "acceptance": [{"passed": False}],
+        "changed_files": ["src/cxo/benchmark.py"],
+        "cleanup_status": "retained",
+        "retained_worktree_path": str(tmp_path / "retained"),
+        "external_call_occurred": True,
+    }
+    insert_benchmark_run(paths.db_path, tmp_path.name, "CASE2", record)
+    raw = routing_evidence(paths.db_path, tmp_path.name, "bounded-coding")
+    assert raw["by_tier"]["codex-luna"]["fail"] == 1
+    insert_benchmark_revalidation(
+        paths.db_path,
+        tmp_path.name,
+        "CASE2",
+        {
+            "run_id": "luna-model-turn",
+            "revalidation_status": "PASS",
+            "acceptance": [{"passed": True}],
+            "changed_files": ["src/cxo/benchmark.py"],
+            "allowed_files_ok": True,
+            "reason": "corrected acceptance environment",
+            "provenance": {"acceptance_environment": "worktree-src-first"},
+            "external_call_occurred": False,
+        },
+    )
+    evidence = routing_evidence(paths.db_path, tmp_path.name, "bounded-coding")
+    luna = evidence["by_tier"]["codex-luna"]
+    assert luna["completed_outcomes"] == luna["success"] == 1
+    assert luna["fail"] == 0
+    assert luna["recent_failure"] is False
 
 
 def test_routing_evidence_rejects_raw_prompt_instead_of_a_hash(tmp_path: Path) -> None:

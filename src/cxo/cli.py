@@ -13,21 +13,24 @@ from rich.table import Table
 
 from cxo import __version__
 from cxo.app_server import AppServerClient, AppServerError
-from cxo.capture import begin_capture, finish_capture, safe_stage_name
 from cxo.benchmark import (
     BENCHMARK_POLICY_VERSION,
     BenchmarkError,
     freeze_case_prompt,
     load_model_mappings,
+    revalidate_run,
     run_case,
     set_model_mapping,
 )
+from cxo.capture import begin_capture, finish_capture, safe_stage_name
 from cxo.config import ProjectPaths, default_config_text, routing_mode
 from cxo.database import (
-    compare_stage_details,
     benchmark_results,
+    compare_stage_details,
     counts,
     create_benchmark_case,
+    get_benchmark_case,
+    get_benchmark_run,
     get_local_runs,
     get_procedures,
     get_stage_baseline,
@@ -37,9 +40,9 @@ from cxo.database import (
     import_baseline,
     import_run_telemetry,
     initialize_database,
-    insert_local_run,
+    insert_benchmark_revalidation,
     insert_benchmark_run,
-    get_benchmark_case,
+    insert_local_run,
     record_routing_decision,
     routing_evidence,
     routing_stats,
@@ -1506,8 +1509,49 @@ def benchmark_results_command(
     for run in payload["runs"]:
         assert isinstance(run, dict)
         console.print(
-            f"{run['run_id']} {run['tier']} {run['status']} duration={run['duration_seconds']}"
+            f"{run['run_id']} {run['tier']} stored={run['stored_status']} "
+            f"effective={run['effective_status']} duration={run['duration_seconds']}"
         )
+
+
+@benchmark_app.command("revalidate")
+def benchmark_revalidate(
+    case_id: str = typer.Argument(...),
+    run_id: str = typer.Option(..., "--run-id"),
+    path: Path = typer.Option(Path("."), "--project"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Append a zero-model local acceptance revalidation for one retained run."""
+    root = _resolve_root(path)
+    paths = ProjectPaths(root)
+    case = get_benchmark_case(paths.db_path, root.name, case_id)
+    if case is None:
+        raise typer.BadParameter(f"No benchmark case found for this project: {case_id}")
+    run = get_benchmark_run(paths.db_path, root.name, case_id, run_id)
+    if run is None:
+        raise typer.BadParameter(f"No benchmark run found for this case: {run_id}")
+    try:
+        result = revalidate_run(case, run)
+    except (BenchmarkError, GitError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    insert_benchmark_revalidation(paths.db_path, root.name, case_id, result)
+    updated = get_benchmark_run(paths.db_path, root.name, case_id, run_id)
+    assert updated is not None
+    payload = {
+        "run_id": run_id,
+        "stored_status": updated["stored_status"],
+        "effective_status": updated["effective_status"],
+        "revalidated": updated["revalidated"],
+        "revalidation": updated["revalidation"],
+        "external_call_occurred": False,
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(f"Benchmark revalidation: {case_id} / {run_id}")
+    console.print(f"Stored status: {payload['stored_status']}")
+    console.print(f"Effective status: {payload['effective_status']}")
+    console.print("External model call: no")
 
 
 @benchmark_app.command("compare")

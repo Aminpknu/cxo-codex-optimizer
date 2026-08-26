@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,15 @@ import cxo.benchmark as benchmark
 import cxo.codex_launcher as launcher
 from cxo.cli import _benchmark_payload
 from cxo.config import ProjectPaths
-from cxo.database import create_benchmark_case, get_benchmark_case, initialize_database
+from cxo.database import (
+    benchmark_results,
+    create_benchmark_case,
+    get_benchmark_case,
+    get_benchmark_run,
+    initialize_database,
+    insert_benchmark_revalidation,
+    insert_benchmark_run,
+)
 from cxo.git_state import GitState
 
 
@@ -139,6 +148,213 @@ def test_cli_error_without_events_is_not_model_failure_evidence() -> None:
     assert luna["failures"] == 0
     assert luna["infrastructure_errors"] == 1
     assert luna["success_rate"] is None
+
+
+def test_acceptance_uses_worktree_cwd_and_src_first_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = tmp_path / "detached"
+    source = worktree / "src"
+    source.mkdir(parents=True)
+    monkeypatch.setenv("PYTHONPATH", "existing-one" + benchmark.os.pathsep + "existing-two")
+    calls: list[dict[str, object]] = []
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del args
+        calls.append(kwargs)
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(benchmark.subprocess, "run", run)
+    results = benchmark._run_acceptance(worktree, ["python -m pytest"], 10)
+    environment = calls[0]["env"]
+    assert isinstance(environment, dict)
+    assert calls[0]["cwd"] == worktree
+    assert environment["PYTHONPATH"].split(benchmark.os.pathsep) == [
+        str(source.resolve()),
+        "existing-one",
+        "existing-two",
+    ]
+    assert results[0]["environment"] == {
+        "cwd": str(worktree),
+        "worktree_src_prepend": str(source.resolve()),
+        "inherited_pythonpath": True,
+    }
+    assert "existing-one" not in str(results)
+
+
+def test_acceptance_worktree_package_cannot_be_shadowed_by_existing_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = tmp_path / "detached"
+    worktree_package = worktree / "src" / "cxo"
+    competing_package = tmp_path / "competing" / "cxo"
+    worktree_package.mkdir(parents=True)
+    competing_package.mkdir(parents=True)
+    (worktree_package / "__init__.py").write_text("", encoding="utf-8")
+    (competing_package / "__init__.py").write_text("", encoding="utf-8")
+    (worktree_package / "benchmark.py").write_text("MARKER = 'worktree'\n", encoding="utf-8")
+    (competing_package / "benchmark.py").write_text("MARKER = 'competing'\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "competing"))
+    results = benchmark._run_acceptance(
+        worktree,
+        [
+            f'"{sys.executable}" -c '
+            '"import cxo.benchmark; assert cxo.benchmark.MARKER == \'worktree\'"'
+        ],
+        10,
+    )
+    assert results[0]["passed"] is True
+
+
+def _stored_run(worktree: Path, status: str = "FAIL") -> dict[str, object]:
+    return {
+        "run_id": "run-1",
+        "tier": "codex-luna",
+        "configured_model": "gpt-5.6-luna",
+        "actual_model": "gpt-5.6-luna",
+        "reasoning_effort": "medium",
+        "status": status,
+        "duration_seconds": 1.0,
+        "process_exit_code": 0,
+        "event_count": 2,
+        "input_tokens": 11,
+        "output_tokens": 7,
+        "acceptance": [{"passed": False, "stderr_summary": "old environment"}],
+        "changed_files": ["src/cxo/benchmark.py"],
+        "diff_stat": "old stat",
+        "cleanup_status": "retained",
+        "retained_worktree_path": str(worktree),
+        "external_call_occurred": True,
+    }
+
+
+def _case_record(tmp_path: Path) -> dict[str, object]:
+    return {
+        "case_id": "TINY",
+        "prompt_hash": "a" * 64,
+        "prompt_path": str(tmp_path / "private-prompt.txt"),
+        "starting_commit": "b" * 40,
+        "task_class": "bounded-coding",
+        "acceptance_commands": ["python -m pytest"],
+        "timeout_seconds": 10,
+        "allowed_files": ["src/cxo/benchmark.py"],
+        "reasoning_effort": "medium",
+    }
+
+
+def test_revalidation_supports_non_git_snapshot_and_preserves_raw_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = tmp_path / "retained"
+    changed_file = worktree / "src" / "cxo" / "benchmark.py"
+    changed_file.parent.mkdir(parents=True)
+    changed_file.write_text("token_work_proxy = 1\n", encoding="utf-8")
+    assert not (worktree / ".git").exists()
+    case = _case_record(tmp_path)
+    run = _stored_run(worktree)
+    monkeypatch.setattr(
+        benchmark,
+        "codex_command",
+        lambda _: pytest.fail("revalidation must not launch Codex"),
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "_git",
+        lambda *args, **kwargs: pytest.fail("snapshot revalidation must not query Git"),
+    )
+    acceptance_cwds: list[Path] = []
+
+    def acceptance(worktree: Path, commands: list[str], timeout: int) -> list[dict[str, object]]:
+        del commands, timeout
+        acceptance_cwds.append(worktree)
+        return [{"passed": True}]
+
+    monkeypatch.setattr(
+        benchmark,
+        "_run_acceptance",
+        acceptance,
+    )
+    result = benchmark.revalidate_run(case, run)
+    assert result["revalidation_status"] == "PASS"
+    assert result["external_call_occurred"] is False
+    assert acceptance_cwds == [worktree]
+    assert result["changed_files"] == run["changed_files"]
+    provenance = result["provenance"]
+    assert isinstance(provenance, dict)
+    assert provenance["snapshot_integrity"] == {
+        "status": "PASS",
+        "checked_changed_files": ["src/cxo/benchmark.py"],
+        "missing_changed_files": [],
+        "invalid_changed_files": [],
+        "snapshot_git_required": False,
+    }
+    assert run["status"] == "FAIL"
+    assert run["input_tokens"] == 11
+
+
+def test_revalidation_also_supports_registered_worktree_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = tmp_path / "retained"
+    changed_file = worktree / "src" / "cxo" / "benchmark.py"
+    changed_file.parent.mkdir(parents=True)
+    changed_file.write_text("token_work_proxy = 1\n", encoding="utf-8")
+    (worktree / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    monkeypatch.setattr(benchmark, "_run_acceptance", lambda *args: [{"passed": True}])
+    result = benchmark.revalidate_run(_case_record(tmp_path), _stored_run(worktree))
+    assert result["revalidation_status"] == "PASS"
+
+
+def test_revalidation_fails_cleanly_for_missing_stored_snapshot_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = tmp_path / "retained"
+    worktree.mkdir()
+    monkeypatch.setattr(benchmark, "_run_acceptance", lambda *args: [{"passed": True}])
+    result = benchmark.revalidate_run(_case_record(tmp_path), _stored_run(worktree))
+    assert result["revalidation_status"] == "FAIL"
+    provenance = result["provenance"]
+    assert isinstance(provenance, dict)
+    integrity = provenance["snapshot_integrity"]
+    assert isinstance(integrity, dict)
+    assert integrity["missing_changed_files"] == ["src/cxo/benchmark.py"]
+
+
+def test_successful_revalidation_effective_status_preserves_raw_history(tmp_path: Path) -> None:
+    db_path = tmp_path / "cxo.sqlite"
+    initialize_database(db_path)
+    case = create_benchmark_case(db_path, "demo", _case_record(tmp_path))
+    insert_benchmark_run(db_path, "demo", "TINY", _stored_run(tmp_path / "retained"))
+    overlay = {
+        "run_id": "run-1",
+        "revalidation_status": "PASS",
+        "acceptance": [{"passed": True}],
+        "changed_files": ["src/cxo/benchmark.py"],
+        "diff_stat": "new stat",
+        "allowed_files_ok": True,
+        "reason": "fixed environment",
+        "provenance": {"acceptance_environment": "worktree-src-first"},
+        "external_call_occurred": False,
+    }
+    insert_benchmark_revalidation(db_path, "demo", "TINY", overlay)
+    row = get_benchmark_run(db_path, "demo", "TINY", "run-1")
+    assert row is not None
+    assert row["stored_status"] == "FAIL"
+    assert row["effective_status"] == row["status"] == "PASS"
+    assert row["revalidated"] is True
+    assert row["acceptance"] == _stored_run(tmp_path / "retained")["acceptance"]
+    assert row["revalidation"] == row["revalidations"][-1]
+    payload = _benchmark_payload(case, benchmark_results(db_path, "demo", "TINY"))
+    luna = payload["by_tier"]["codex-luna"]
+    assert luna["successes"] == 1
+    assert luna["failures"] == 0
+
+
+def test_missing_retained_worktree_is_a_clean_revalidation_error(tmp_path: Path) -> None:
+    with pytest.raises(
+        benchmark.BenchmarkError, match="retained benchmark worktree is unavailable"
+    ):
+        benchmark.revalidate_run(_case_record(tmp_path), _stored_run(tmp_path / "missing"))
 
 
 def test_missing_codex_is_a_clean_benchmark_error(monkeypatch: pytest.MonkeyPatch) -> None:

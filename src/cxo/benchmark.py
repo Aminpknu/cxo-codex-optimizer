@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import subprocess
 import time
 from hashlib import sha256
@@ -119,9 +120,33 @@ def _summary(value: str | bytes | None, maximum: int = 500) -> str:
     return text[:maximum]
 
 
+def acceptance_environment(worktree: Path) -> tuple[dict[str, str], dict[str, object]]:
+    """Build the isolated environment used only by deterministic acceptance.
+
+    The worktree source directory must win over an editable installation from the
+    checkout that launched CXO.  The compact provenance deliberately records no
+    inherited environment values.
+    """
+    environment = os.environ.copy()
+    source = (worktree / "src").resolve()
+    provenance: dict[str, object] = {
+        "cwd": str(worktree),
+        "worktree_src_prepend": None,
+        "inherited_pythonpath": "PYTHONPATH" in environment,
+    }
+    if source.is_dir():
+        existing = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = (
+            f"{source}{os.pathsep}{existing}" if existing else str(source)
+        )
+        provenance["worktree_src_prepend"] = str(source)
+    return environment, provenance
+
+
 def _run_acceptance(
     worktree: Path, commands: list[str], timeout_seconds: int
 ) -> list[dict[str, object]]:
+    environment, provenance = acceptance_environment(worktree)
     results: list[dict[str, object]] = []
     for command in commands:
         started = time.monotonic()
@@ -132,6 +157,7 @@ def _run_acceptance(
                 shell=True,
                 text=True,
                 capture_output=True,
+                env=environment,
                 timeout=timeout_seconds,
                 check=False,
             )
@@ -143,6 +169,7 @@ def _run_acceptance(
                     "stdout_summary": _summary(result.stdout),
                     "stderr_summary": _summary(result.stderr),
                     "passed": result.returncode == 0,
+                    "environment": provenance,
                 }
             )
         except subprocess.TimeoutExpired as exc:
@@ -155,9 +182,116 @@ def _run_acceptance(
                     "stderr_summary": _summary(exc.stderr),
                     "passed": False,
                     "timeout": True,
+                    "environment": provenance,
                 }
             )
     return results
+
+
+def _changed_files_and_policy(
+    worktree: Path, allowed_value: object
+) -> tuple[list[str], str, bool]:
+    """Recompute the changed-file evidence against frozen allowed-file patterns."""
+    changed = [
+        line
+        for line in _git(worktree, "status", "--porcelain=v1", "-uall").stdout.splitlines()
+        if line
+    ]
+    changed_files = [line[3:].split(" -> ")[-1] for line in changed]
+    diff_stat = _git(worktree, "diff", "--stat").stdout.strip()
+    allowed = allowed_value if isinstance(allowed_value, list) else []
+    if not all(isinstance(pattern, str) for pattern in allowed):
+        raise BenchmarkError("case has invalid allowed-file patterns")
+    allowed_ok = not allowed or all(
+        any(fnmatch.fnmatch(path, pattern) for pattern in allowed) for path in changed_files
+    )
+    return changed_files, diff_stat, allowed_ok
+
+
+def _stored_changed_files_and_policy(
+    worktree: Path, run: dict[str, object], allowed_value: object
+) -> tuple[list[str], bool, dict[str, object]]:
+    """Validate immutable model-run paths against a retained filesystem snapshot.
+
+    A cleanup-retained benchmark directory may no longer be registered as a Git
+    worktree.  Revalidation therefore never asks Git about that directory: the
+    stored changed-file list is the model-run provenance and only those paths are
+    inspected in the snapshot.
+    """
+    changed_value = run.get("changed_files")
+    if not isinstance(changed_value, list) or not all(
+        isinstance(path, str) for path in changed_value
+    ):
+        raise BenchmarkError("benchmark run has invalid stored changed-file provenance")
+    changed_files = list(changed_value)
+    allowed = allowed_value if isinstance(allowed_value, list) else []
+    if not all(isinstance(pattern, str) for pattern in allowed):
+        raise BenchmarkError("case has invalid allowed-file patterns")
+    allowed_ok = not allowed or all(
+        any(fnmatch.fnmatch(path, pattern) for pattern in allowed) for path in changed_files
+    )
+    invalid_paths: list[str] = []
+    missing_paths: list[str] = []
+    for path in changed_files:
+        relative = Path(path)
+        if not path or relative.is_absolute() or ".." in relative.parts:
+            invalid_paths.append(path)
+        elif not (worktree / relative).exists():
+            missing_paths.append(path)
+    integrity_ok = not invalid_paths and not missing_paths
+    return changed_files, allowed_ok, {
+        "status": "PASS" if integrity_ok else "FAIL",
+        "checked_changed_files": changed_files,
+        "missing_changed_files": missing_paths,
+        "invalid_changed_files": invalid_paths,
+        "snapshot_git_required": False,
+    }
+
+
+def revalidate_run(case: dict[str, object], run: dict[str, object]) -> dict[str, object]:
+    """Rerun only frozen local acceptance for a retained benchmark snapshot.
+
+    This intentionally never resolves a Codex launcher or reads model mappings.
+    """
+    retained = run.get("retained_worktree_path")
+    if not isinstance(retained, str) or not retained:
+        raise BenchmarkError("benchmark run has no retained worktree to revalidate")
+    worktree = Path(retained)
+    if not worktree.is_dir():
+        raise BenchmarkError(f"retained benchmark worktree is unavailable: {worktree}")
+    commands_value = case.get("acceptance_commands")
+    timeout = case.get("timeout_seconds")
+    if not isinstance(commands_value, list) or not commands_value or not all(
+        isinstance(command, str) for command in commands_value
+    ):
+        raise BenchmarkError("benchmark case needs at least one deterministic acceptance command")
+    if not isinstance(timeout, int):
+        raise BenchmarkError("case has invalid frozen timeout")
+    changed_files, allowed_ok, integrity = _stored_changed_files_and_policy(
+        worktree, run, case.get("allowed_files", [])
+    )
+    acceptance = _run_acceptance(worktree, commands_value, timeout)
+    acceptance_ok = bool(acceptance) and all(bool(item["passed"]) for item in acceptance)
+    integrity_ok = integrity["status"] == "PASS"
+    return {
+        "run_id": run["run_id"],
+        "revalidation_status": "PASS" if integrity_ok and allowed_ok and acceptance_ok else "FAIL",
+        "acceptance": acceptance,
+        "changed_files": changed_files,
+        "diff_stat": run.get("diff_stat"),
+        "allowed_files_ok": allowed_ok,
+        "reason": (
+            "frozen deterministic acceptance rerun in retained benchmark snapshot"
+            if integrity_ok
+            else "retained benchmark snapshot does not match stored changed-file provenance"
+        ),
+        "provenance": {
+            "worktree": str(worktree),
+            "acceptance_environment": "worktree-src-first",
+            "snapshot_integrity": integrity,
+        },
+        "external_call_occurred": False,
+    }
 
 
 def _actual_model_from_jsonl(path: Path) -> str | None:
@@ -314,20 +448,9 @@ def run_case(
             telemetry = parse_exec_jsonl(transcript_path)
         except TelemetryParseError:
             telemetry = None
-        changed = [
-            line
-            for line in _git(worktree, "status", "--porcelain=v1", "-uall").stdout.splitlines()
-            if line
-        ]
-        changed_files = [line[3:].split(" -> ")[-1] for line in changed]
-        diff_stat = _git(worktree, "diff", "--stat").stdout.strip()
         ending_head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
-        allowed_value = case.get("allowed_files", [])
-        allowed = allowed_value if isinstance(allowed_value, list) else []
-        if not all(isinstance(pattern, str) for pattern in allowed):
-            raise BenchmarkError("case has invalid allowed-file patterns")
-        allowed_ok = not allowed or all(
-            any(fnmatch.fnmatch(path, pattern) for pattern in allowed) for path in changed_files
+        changed_files, diff_stat, allowed_ok = _changed_files_and_policy(
+            worktree, case.get("allowed_files", [])
         )
         acceptance = [] if timed_out else _run_acceptance(worktree, commands, timeout)
         acceptance_ok = bool(acceptance) and all(bool(item["passed"]) for item in acceptance)

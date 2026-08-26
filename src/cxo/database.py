@@ -233,6 +233,23 @@ CREATE TABLE IF NOT EXISTS benchmark_runs (
 );
 CREATE INDEX IF NOT EXISTS benchmark_runs_case_tier_idx
 ON benchmark_runs(benchmark_case_id, normalized_tier, benchmark_run_id DESC);
+
+CREATE TABLE IF NOT EXISTS benchmark_revalidations (
+    benchmark_revalidation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    benchmark_run_id INTEGER NOT NULL,
+    revalidation_status TEXT NOT NULL,
+    acceptance_json TEXT NOT NULL DEFAULT '[]',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    diff_stat TEXT,
+    allowed_files_ok INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    external_call_occurred INTEGER NOT NULL DEFAULT 0,
+    revalidated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(benchmark_run_id) REFERENCES benchmark_runs(benchmark_run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS benchmark_revalidations_run_idx
+ON benchmark_revalidations(benchmark_run_id, benchmark_revalidation_id DESC);
 """
 
 _SHA256_HEX = frozenset("0123456789abcdef")
@@ -607,7 +624,11 @@ def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, 
             )
         benchmark_rows = conn.execute(
             """SELECT br.normalized_tier, br.status, br.duration_seconds, br.actual_model,
-                      br.event_count
+                      br.event_count,
+                      (SELECT bvr.revalidation_status FROM benchmark_revalidations bvr
+                       WHERE bvr.benchmark_run_id=br.benchmark_run_id
+                         AND bvr.revalidation_status='PASS'
+                       ORDER BY bvr.benchmark_revalidation_id DESC LIMIT 1) AS revalidated_status
                FROM benchmark_runs br
                JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
                JOIN projects p ON p.project_id=bc.project_id
@@ -619,7 +640,7 @@ def routing_evidence(db_path: Path, project: str, task_class: str) -> dict[str, 
             # evidence from captured stages, preserving case/run provenance in its own tables.
             if row["actual_model"] is not None or int(row["event_count"] or 0) > 0:
                 outcomes.setdefault(str(row["normalized_tier"]), []).append(
-                    (str(row["status"]), row["duration_seconds"])
+                    (str(row["revalidated_status"] or row["status"]), row["duration_seconds"])
                 )
     by_tier: dict[str, dict[str, object]] = {}
     for tier, values in sorted(outcomes.items()):
@@ -799,7 +820,8 @@ def insert_benchmark_run(
     """Persist concise benchmark evidence; raw prompts/transcripts are intentionally absent."""
     with connect(db_path) as conn:
         row = conn.execute(
-            """SELECT bc.benchmark_case_id FROM benchmark_cases bc JOIN projects p ON p.project_id=bc.project_id
+            """SELECT bc.benchmark_case_id FROM benchmark_cases bc
+               JOIN projects p ON p.project_id=bc.project_id
                WHERE p.name=? AND bc.case_key=?""",
             (project, case_id),
         ).fetchone()
@@ -839,37 +861,130 @@ def insert_benchmark_run(
         )
 
 
+def get_benchmark_run(
+    db_path: Path, project: str, case_id: str, run_id: str
+) -> dict[str, object] | None:
+    """Return one retained benchmark run with append-only revalidation history."""
+    if not db_path.exists():
+        return None
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT br.* FROM benchmark_runs br
+               JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
+               JOIN projects p ON p.project_id=bc.project_id
+               WHERE p.name=? AND bc.case_key=? AND br.run_key=?""",
+            (project, case_id, run_id),
+        ).fetchone()
+        if row is None:
+            return None
+        revalidations = conn.execute(
+            """SELECT * FROM benchmark_revalidations WHERE benchmark_run_id=?
+               ORDER BY benchmark_revalidation_id""",
+            (int(row["benchmark_run_id"]),),
+        ).fetchall()
+    return _benchmark_run_from_row(row, revalidations)
+
+
+def insert_benchmark_revalidation(
+    db_path: Path, project: str, case_id: str, record: dict[str, object]
+) -> None:
+    """Append a local-only acceptance overlay without modifying model telemetry."""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT br.benchmark_run_id FROM benchmark_runs br
+               JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
+               JOIN projects p ON p.project_id=bc.project_id
+               WHERE p.name=? AND bc.case_key=? AND br.run_key=?""",
+            (project, case_id, record["run_id"]),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown benchmark run: {record['run_id']}")
+        conn.execute(
+            """INSERT INTO benchmark_revalidations(
+                benchmark_run_id, revalidation_status, acceptance_json, changed_files_json,
+                diff_stat, allowed_files_ok, reason, provenance_json, external_call_occurred
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                int(row["benchmark_run_id"]),
+                record["revalidation_status"],
+                json.dumps(record.get("acceptance", []), sort_keys=True),
+                json.dumps(record.get("changed_files", []), sort_keys=True),
+                record.get("diff_stat"),
+                int(bool(record.get("allowed_files_ok"))),
+                record["reason"],
+                json.dumps(record.get("provenance", {}), sort_keys=True),
+                int(bool(record.get("external_call_occurred", False))),
+            ),
+        )
+
+
 def benchmark_results(db_path: Path, project: str, case_id: str) -> list[dict[str, object]]:
     if not db_path.exists():
         return []
     with connect(db_path) as conn:
         rows = conn.execute(
-            """SELECT br.* FROM benchmark_runs br JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
+            """SELECT br.* FROM benchmark_runs br
+               JOIN benchmark_cases bc ON bc.benchmark_case_id=br.benchmark_case_id
                JOIN projects p ON p.project_id=bc.project_id WHERE p.name=? AND bc.case_key=?
                ORDER BY br.benchmark_run_id""",
             (project, case_id),
         ).fetchall()
-    return [_benchmark_run_from_row(row) for row in rows]
+        revalidations_by_run = {
+            int(row["benchmark_run_id"]): conn.execute(
+                """SELECT * FROM benchmark_revalidations WHERE benchmark_run_id=?
+                   ORDER BY benchmark_revalidation_id""",
+                (int(row["benchmark_run_id"]),),
+            ).fetchall()
+            for row in rows
+        }
+    return [
+        _benchmark_run_from_row(row, revalidations_by_run[int(row["benchmark_run_id"])])
+        for row in rows
+    ]
 
 
-def _benchmark_run_from_row(row: sqlite3.Row) -> dict[str, object]:
+def _benchmark_run_from_row(
+    row: sqlite3.Row, revalidations: list[sqlite3.Row] | None = None
+) -> dict[str, object]:
     event_count = int(row["event_count"] or 0)
     actual_model = row["actual_model"]
     model_run_evidence = event_count > 0 or actual_model is not None
     stored_status = str(row["status"])
-    status = (
+    raw_effective_status = (
         "CLI_ERROR"
         if not model_run_evidence and stored_status in {"FAIL", "ERROR"}
         else stored_status
     )
+    overlays = [
+        {
+            "revalidated_at": item["revalidated_at"],
+            "revalidation_status": item["revalidation_status"],
+            "acceptance": json.loads(str(item["acceptance_json"])),
+            "changed_files": json.loads(str(item["changed_files_json"])),
+            "diff_stat": item["diff_stat"],
+            "allowed_files_ok": bool(item["allowed_files_ok"]),
+            "reason": item["reason"],
+            "provenance": json.loads(str(item["provenance_json"])),
+            "external_call_occurred": bool(item["external_call_occurred"]),
+        }
+        for item in (revalidations or [])
+    ]
+    successful_revalidation = next(
+        (item for item in reversed(overlays) if item["revalidation_status"] == "PASS"), None
+    )
+    effective_status = "PASS" if successful_revalidation is not None else raw_effective_status
     return {
         "run_id": row["run_key"],
         "tier": row["normalized_tier"],
         "configured_model": row["configured_model"],
         "actual_model": actual_model,
         "reasoning_effort": row["reasoning_effort"],
-        "status": status,
+        "status": effective_status,
         "stored_status": stored_status,
+        "effective_status": effective_status,
+        "revalidated": successful_revalidation is not None,
+        "revalidation": successful_revalidation,
+        "revalidations": overlays,
         "duration_seconds": row["duration_seconds"],
         "process_exit_code": row["process_exit_code"],
         "event_count": event_count,
