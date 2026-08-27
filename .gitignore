@@ -24,3 +24,15 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Test / coverage artifacts
+.pytest-*/
+.coverage
+htmlcov/
+coverage.xml
+
+# Local logs and databases
+*.log
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

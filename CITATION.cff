@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use CXO in research or tooling, please cite this software."
+title: "CXO — Codex eXecution Optimizer"
+type: software
+authors:
+  - family-names: Zarei
+    given-names: Amin
+    alias: Aminpknu
+version: 0.3.0
+date-released: 2026-08-27
+license: MIT
+repository-code: "https://github.com/Aminpknu/cxo-codex-optimizer"
+url: "https://github.com/Aminpknu/cxo-codex-optimizer"
+abstract: >-
+  A local-first orchestration and evidence layer for Codex development
+  workflows, with compact verified context, conservative routing,
+  isolated model-tier benchmarks, and advisory learning from verified outcomes.
+keywords:
+  - Codex
+  - developer tools
+  - local-first
+  - LLM orchestration
+  - model routing

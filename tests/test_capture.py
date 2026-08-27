@@ -4,8 +4,8 @@ import subprocess
 from pathlib import Path
 
 from cxo.capture import begin_capture, finish_capture, load_capture, parse_report_sections
-from cxo.git_state import GitError
 from cxo.database import get_stage_baseline, initialize_database
+from cxo.git_state import GitError
 
 
 def run(cwd: Path, *args: str) -> None:

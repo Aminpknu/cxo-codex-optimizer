@@ -1,32 +1,33 @@
-# Publish CXO to GitHub
+# Public release workflow
 
-The public archive intentionally excludes real `.cxo/` state.
+The public repository intentionally excludes real `.cxo/` state. Only `.cxo/.gitkeep` is tracked.
 
-## Windows PowerShell
+## Before a release
 
-After extracting the public archive:
-
-```powershell
-git init -b main
-git add .
-git commit -m "Bootstrap CXO Phase 1 foundation"
-gh auth login
-gh repo create cxo-codex-optimizer --public --source=. --remote=origin --push
+```bash
+git status --short
+git ls-files .cxo
+git grep -n -I -E "(gho_|ghp_|github_pat_|sk-[A-Za-z0-9]|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)"
+pytest
+mypy src/cxo
+ruff check .
 ```
 
-If Git asks for your identity, configure your normal GitHub name/email first.
+Expected:
 
-## Before publishing
+- clean working tree;
+- no tracked private `.cxo` artifacts;
+- no secret-like values in tracked files;
+- all quality gates pass.
 
-Confirm:
+## Publish
 
-```powershell
-git status
-git check-ignore -v .cxo/cxo.sqlite
+```bash
+gh auth status
+gh repo create Aminpknu/cxo-codex-optimizer --public --source=. --remote=origin --push
+gh release create v0.3.0 --title "CXO v0.3.0" --notes-file CHANGELOG.md
 ```
 
-The `.cxo/` database, prompts, handoffs, and real baseline records must remain ignored.
+## After publishing
 
-## License
-
-The repository currently leaves the software license unresolved. Choose and add a license before calling the project an official open-source release.
+Verify the remote commit, GitHub Actions, README rendering, license, topics and release notes. Enable secret scanning and push protection where available.

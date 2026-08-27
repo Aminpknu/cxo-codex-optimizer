@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+<rect width="1600" height="900" fill="#091126"/>
+<rect x="65" y="50" width="1470" height="140" rx="28" fill="#121d39" stroke="#35558d" stroke-width="3"/>
+<text x="105" y="138" font-family="Arial, sans-serif" font-size="72" font-weight="700" fill="#f7f9ff" text-anchor="start">CXO</text>
+<text x="315" y="138" font-family="Arial, sans-serif" font-size="56" font-weight="700" fill="#a9dcff" text-anchor="start">Codex eXecution Optimizer</text>
+<text x="105" y="174" font-family="Arial, sans-serif" font-size="27" font-weight="400" fill="#c9d3e7" text-anchor="start">Local-first orchestration • verified context • evidence-based routing • no silent cloud execution</text>
+<text x="80" y="270" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#48c8ff" text-anchor="start">SAFE END-TO-END WORKFLOW</text>
+<rect x="80" y="305" width="210" height="135" rx="22" fill="#14213f" stroke="#3f64a3" stroke-width="3"/>
+<text x="100" y="337" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#48c8ff" text-anchor="start">TASK</text>
+<text x="185" y="385" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">Task file</text>
+<rect x="335" y="305" width="220" height="135" rx="22" fill="#14213f" stroke="#3f64a3" stroke-width="3"/>
+<text x="355" y="337" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#48c8ff" text-anchor="start">ROUTE</text>
+<text x="445" y="370" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">Safety +</text>
+<text x="445" y="402" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">classification</text>
+<rect x="600" y="305" width="220" height="135" rx="22" fill="#14213f" stroke="#3f64a3" stroke-width="3"/>
+<text x="620" y="337" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#48c8ff" text-anchor="start">EVIDENCE</text>
+<text x="710" y="370" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">History +</text>
+<text x="710" y="402" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">learning</text>
+<rect x="865" y="305" width="230" height="135" rx="22" fill="#14213f" stroke="#3f64a3" stroke-width="3"/>
+<text x="885" y="337" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#48c8ff" text-anchor="start">DISPOSITION</text>
+<text x="980" y="370" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">Deterministic</text>
+<text x="980" y="402" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">local / PF2</text>
+<rect x="1140" y="305" width="210" height="135" rx="22" fill="#14213f" stroke="#3f64a3" stroke-width="3"/>
+<text x="1160" y="337" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#48c8ff" text-anchor="start">VERIFY</text>
+<text x="1245" y="370" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">Verify +</text>
+<text x="1245" y="402" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">measure</text>
+<rect x="1395" y="305" width="130" height="135" rx="22" fill="#14213f" stroke="#3f64a3" stroke-width="3"/>
+<text x="1415" y="337" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#48c8ff" text-anchor="start">LEARN</text>
+<text x="1460" y="385" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f3f6ff" text-anchor="middle">Learn</text>
+<path d="M300 372h24m-10-10 10 10-10 10" fill="none" stroke="#55c9ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M565 372h24m-10-10 10 10-10 10" fill="none" stroke="#55c9ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M830 372h24m-10-10 10 10-10 10" fill="none" stroke="#55c9ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1105 372h24m-10-10 10 10-10 10" fill="none" stroke="#55c9ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1360 372h24m-10-10 10 10-10 10" fill="none" stroke="#55c9ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="80" y="525" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#48c8ff" text-anchor="start">CONTROLLED EVIDENCE</text>
+<rect x="80" y="555" width="220" height="145" rx="22" fill="#123148" stroke="#2e9cc8" stroke-width="3"/>
+<text x="190" y="625" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#f7f9ff" text-anchor="middle">115</text>
+<text x="190" y="668" font-family="Arial, sans-serif" font-size="21" font-weight="400" fill="#c9d3e7" text-anchor="middle">tests passed</text>
+<rect x="330" y="555" width="220" height="145" rx="22" fill="#123148" stroke="#2e9cc8" stroke-width="3"/>
+<text x="440" y="625" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#f7f9ff" text-anchor="middle">25</text>
+<text x="440" y="668" font-family="Arial, sans-serif" font-size="21" font-weight="400" fill="#c9d3e7" text-anchor="middle">verified stages</text>
+<rect x="580" y="555" width="220" height="145" rx="22" fill="#123148" stroke="#2e9cc8" stroke-width="3"/>
+<text x="690" y="625" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#f7f9ff" text-anchor="middle">3/3</text>
+<text x="690" y="668" font-family="Arial, sans-serif" font-size="21" font-weight="400" fill="#c9d3e7" text-anchor="middle">Luna passes</text>
+<rect x="830" y="555" width="220" height="145" rx="22" fill="#123148" stroke="#2e9cc8" stroke-width="3"/>
+<text x="940" y="625" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#f7f9ff" text-anchor="middle">3/3</text>
+<text x="940" y="668" font-family="Arial, sans-serif" font-size="21" font-weight="400" fill="#c9d3e7" text-anchor="middle">Terra passes</text>
+<rect x="1080" y="555" width="220" height="145" rx="22" fill="#153f35" stroke="#39b77f" stroke-width="3"/>
+<text x="1190" y="625" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#f7f9ff" text-anchor="middle">−36.4%</text>
+<text x="1190" y="668" font-family="Arial, sans-serif" font-size="21" font-weight="400" fill="#c9d3e7" text-anchor="middle">work proxy</text>
+<rect x="1330" y="555" width="220" height="145" rx="22" fill="#153f35" stroke="#39b77f" stroke-width="3"/>
+<text x="1440" y="625" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#f7f9ff" text-anchor="middle">−43.2%</text>
+<text x="1440" y="668" font-family="Arial, sans-serif" font-size="21" font-weight="400" fill="#c9d3e7" text-anchor="middle">elapsed time</text>
+<rect x="80" y="755" width="1450" height="85" rx="18" fill="#121d39" stroke="#35558d" stroke-width="2"/>
+<text x="110" y="810" font-family="Arial, sans-serif" font-size="28" font-weight="400" fill="#a9dcff" text-anchor="start">github.com/Aminpknu/cxo-codex-optimizer</text>
+<text x="1495" y="790" font-family="Arial, sans-serif" font-size="22" font-weight="700" fill="#ffe37a" text-anchor="end">Measured proxy ≠ credits</text>
+<text x="1495" y="820" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#c9d3e7" text-anchor="end">3 matched bounded-coding cases, Medium effort</text>
+</svg>

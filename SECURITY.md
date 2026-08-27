@@ -6,8 +6,10 @@ CXO processes development history that may include source code, prompts, logs, G
 
 - `.cxo/` local state is ignored by Git.
 - Third-party cloud providers are disabled by default.
-- Unknown usage data is never inferred and stored as observed fact.
-- Real Codex transcripts and authentication files must not be committed.
+- `cxo run` never invokes Codex or a cloud model automatically.
+- Local model execution is loopback-only and explicit.
+- Unknown usage data is never inferred or stored as observed fact.
+- Learning remains advisory and cannot lower safety floors or enable providers.
 
 ## Never commit
 
@@ -17,4 +19,8 @@ CXO processes development history that may include source code, prompts, logs, G
 - real `.cxo/cxo.sqlite` databases
 - unreviewed reports containing proprietary source or personal data
 
-Future provider integrations must include a secret scan/redaction gate before third-party transmission.
+## Reporting a vulnerability
+
+Please use GitHub's private security-advisory workflow for this repository. Do not open a public issue containing credentials, private prompts, proprietary code, or exploit details.
+
+Provider integrations must preserve the local-first boundary and include a secret-scan/redaction gate before third-party transmission.

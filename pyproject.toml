@@ -5,9 +5,29 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cxo-codex-optimizer"
 version = "0.3.0"
-description = "Local-first preflight and handoff tooling for reducing repeated Codex work across staged software projects."
+description = "Local-first Codex workflow optimizer with safe routing, compact verified context, isolated benchmarks, and evidence-based learning."
 readme = "README.md"
 requires-python = ">=3.11"
+license = {file = "LICENSE"}
+authors = [
+  {name = "Amin Zarei"},
+]
+keywords = [
+  "codex",
+  "developer-tools",
+  "local-first",
+  "llm",
+  "model-routing",
+  "ollama",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 dependencies = [
   "typer>=0.12",
   "rich>=13.7",
@@ -20,6 +40,12 @@ dev = [
   "ruff>=0.6",
   "mypy>=1.11",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Aminpknu/cxo-codex-optimizer"
+Repository = "https://github.com/Aminpknu/cxo-codex-optimizer"
+Issues = "https://github.com/Aminpknu/cxo-codex-optimizer/issues"
+Changelog = "https://github.com/Aminpknu/cxo-codex-optimizer/blob/main/CHANGELOG.md"
 
 [project.scripts]
 cxo = "cxo.cli:app"
@@ -37,6 +63,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/cxo/cli.py" = ["B008"]
 
 [tool.mypy]
 python_version = "3.11"

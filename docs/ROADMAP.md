@@ -1,35 +1,32 @@
-# CXO implementation roadmap
+# CXO roadmap
 
-## Phase 0 — Baseline
-Capture historical successful/failed stages without optimization.
+## Completed practical workflow
 
-## Phase 1 — Foundation — complete
-- `cxo init`
-- SQLite schema
-- Git-state collector
-- `cxo status`
-- baseline JSON import
+- Phase 0 — baseline evidence and conservative unknown handling
+- Phase 1 — local project foundation, SQLite, Git state, status and doctor
+- Phase 2 — capture, handoff and verified stage evidence
+- Phase 3 — compact PF2 preflight generation
+- Phase 4 — Codex account, CLI and Desktop telemetry
+- Phase 5 — advisory routing and explicit loopback-only local execution
+- Phase 6 — evidence-aware routing with hard safety floors
+- Phase 7 — isolated Codex tier benchmarks and revalidation overlays
+- Phase 8 — append-only, advisory post-stage learning
+- Phase 10 — safe `cxo run` orchestration and manual Codex preparation
 
-## Phase 2 — Capture + handoff — complete
-- deterministic handoff rendering from stored stage evidence
-- latest-stage lookup or explicit `--stage` selection
-- `.cxo/handoffs/latest.md` copy/paste artifact
-- `cxo capture begin` records the clean pre-stage Git checkpoint
-- `cxo capture finish` records Git/report/test evidence without hand-written JSON
-- conservative parsing only from explicitly recognized report headings
-- missing telemetry remains explicitly `unknown`
+The practical personal-use checkpoint is complete: 115 tests and 25 verified stages.
 
-## Phase 3 — Preflight — next
-Build `cxo preflight`: next-stage prompt + verified history → minimal context and recommended execution policy.
+## Near-term public roadmap
 
-## Phase 4 — Codex telemetry
-Capture official machine-readable Codex run usage automatically.
+1. Broaden controlled calibration across debugging, refactoring and architecture task classes.
+2. Improve install and release packaging for Windows, macOS and Linux.
+3. Add sanitized example projects and end-to-end tutorials.
+4. Improve terminal summaries while preserving structured JSON output.
+5. Evaluate dashboard and MCP/skill integrations only after the core safety model remains stable.
 
-## Phase 5 — Cheap intelligence
-Add provider-agnostic summarization/classification through a routing gateway; local models first where practical.
+## Non-goals for the current release
 
-## Phase 6 — Adaptive routing
-Recommend Codex model/reasoning based on novelty, complexity, risk, previous outcomes, and remaining allowance.
-
-## Phase 7+ — Benchmarking, learning, dashboard, direct execution, MCP/skill integration
-Only after the core loop demonstrates lower credits per successful stage.
+- silent cloud or Codex execution;
+- autonomous destructive command execution;
+- inferring credits, prices or missing telemetry;
+- treating planning attempts as verified outcomes;
+- allowing learned evidence to lower safety floors or enable providers.

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -86,7 +86,7 @@ def begin_capture(root: Path, stages_dir: Path, stage_id: str, objective: str) -
         stage_id=stage_id,
         objective=objective,
         start_commit=git_state.commit,
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=datetime.now(UTC).isoformat(),
     )
     target = session_path(stages_dir, stage_id)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +224,7 @@ def finish_capture(
         start_commit=session.start_commit,
         end_commit=git_state.commit,
         capture_started_at=session.started_at,
-        capture_finished_at=datetime.now(timezone.utc).isoformat(),
+        capture_finished_at=datetime.now(UTC).isoformat(),
         changed_files_count=len(changed_files),
         changed_files=changed_files,
         verification=VerificationRecord(tests=tests or parsed_tests, quality_gates=merged_gates),
@@ -247,7 +247,7 @@ def finish_capture(
 
     receipt = {
         "stage_id": stage_id,
-        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "captured_at": datetime.now(UTC).isoformat(),
         "report_file": report_path.name,
         "end_commit": git_state.commit,
         "changed_files_count": len(changed_files),
