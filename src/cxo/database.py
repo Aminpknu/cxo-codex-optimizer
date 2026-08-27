@@ -263,6 +263,37 @@ CREATE TABLE IF NOT EXISTS learning_snapshots (
 );
 CREATE INDEX IF NOT EXISTS learning_snapshots_project_idx
 ON learning_snapshots(project_id, learning_snapshot_id DESC);
+
+CREATE TABLE IF NOT EXISTS orchestration_runs (
+    orchestration_run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_key TEXT NOT NULL UNIQUE,
+    project_id INTEGER NOT NULL,
+    task_hash TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    reasoning_effort TEXT,
+    baseline_tier TEXT NOT NULL,
+    adaptive_tier TEXT NOT NULL,
+    effective_tier TEXT NOT NULL,
+    safety_floor TEXT NOT NULL,
+    learned_preferred_tier TEXT,
+    learned_confidence TEXT,
+    disposition TEXT NOT NULL,
+    provider_availability_json TEXT NOT NULL DEFAULT '{}',
+    effective_executable INTEGER NOT NULL DEFAULT 0,
+    preflight_path TEXT,
+    preflight_hash TEXT,
+    external_call_occurred INTEGER NOT NULL DEFAULT 0,
+    local_run_key TEXT,
+    deterministic_result_json TEXT,
+    completion_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+    completion_ref TEXT,
+    policy_versions_json TEXT NOT NULL DEFAULT '{}',
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS orchestration_runs_project_created_idx
+ON orchestration_runs(project_id, orchestration_run_id DESC);
 """
 
 _SHA256_HEX = frozenset("0123456789abcdef")
@@ -521,6 +552,121 @@ def get_local_runs(db_path: Path, project: str, limit: int) -> list[dict[str, ob
             (project, limit),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def insert_orchestration_run(db_path: Path, project: str, record: dict[str, object]) -> None:
+    """Persist compact run provenance only; task and model-response bodies are excluded."""
+    with connect(db_path) as conn:
+        project_id = _get_or_create_project(conn, project)
+        task_hash = _require_sha256(record.get("task_hash"))
+        conn.execute(
+            """INSERT INTO orchestration_runs(
+                run_key, project_id, task_hash, task_class, reasoning_effort,
+                baseline_tier, adaptive_tier, effective_tier, safety_floor,
+                learned_preferred_tier, learned_confidence, disposition,
+                provider_availability_json, effective_executable, preflight_path,
+                preflight_hash, external_call_occurred, local_run_key,
+                deterministic_result_json, completion_status, completion_ref,
+                policy_versions_json, provenance_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                record["run_id"], project_id, task_hash, record["task_class"],
+                record.get("reasoning_effort"), record["baseline_tier"],
+                record["adaptive_tier"], record["effective_tier"], record["safety_floor"],
+                record.get("learned_preferred_tier"), record.get("learned_confidence"),
+                record["disposition"],
+                json.dumps(record.get("provider_availability", {}), sort_keys=True),
+                int(bool(record.get("effective_executable", False))), record.get("preflight_path"),
+                record.get("preflight_hash"), 0, record.get("local_run_key"),
+                json.dumps(record["deterministic_result"], sort_keys=True)
+                if record.get("deterministic_result") is not None else None,
+                record.get("completion_status", "UNKNOWN"), record.get("completion_ref"),
+                json.dumps(record.get("policy_versions", {}), sort_keys=True),
+                json.dumps(record.get("provenance", {}), sort_keys=True),
+            ),
+        )
+
+
+def update_orchestration_run(
+    db_path: Path, project: str, run_key: str, updates: dict[str, object]
+) -> bool:
+    """Update only explicit compact outcome fields on a project-scoped orchestration run."""
+    allowed = {
+        "disposition": "disposition",
+        "local_run_key": "local_run_key",
+        "deterministic_result": "deterministic_result_json",
+        "completion_status": "completion_status",
+        "completion_ref": "completion_ref",
+    }
+    assignments: list[str] = []
+    values: list[object] = []
+    for key, column in allowed.items():
+        if key not in updates:
+            continue
+        assignments.append(f"{column}=?")
+        value = updates[key]
+        values.append(json.dumps(value, sort_keys=True) if key == "deterministic_result" else value)
+    if not assignments:
+        return False
+    with connect(db_path) as conn:
+        cursor = conn.execute(
+            f"""UPDATE orchestration_runs SET {', '.join(assignments)}
+                WHERE run_key=? AND project_id=(SELECT project_id FROM projects WHERE name=?)""",
+            (*values, run_key, project),
+        )
+    return cursor.rowcount > 0
+
+
+def get_orchestration_run(db_path: Path, project: str, run_key: str) -> dict[str, object] | None:
+    if not db_path.exists():
+        return None
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT run_key AS run_id, task_hash, task_class, reasoning_effort,
+                      baseline_tier, adaptive_tier, effective_tier, safety_floor,
+                      learned_preferred_tier, learned_confidence, disposition,
+                      provider_availability_json, effective_executable, preflight_path,
+                      preflight_hash, external_call_occurred, local_run_key,
+                      deterministic_result_json, completion_status, completion_ref,
+                      policy_versions_json, provenance_json,
+                      orchestration_runs.created_at AS created_at
+               FROM orchestration_runs JOIN projects USING(project_id)
+               WHERE projects.name=? AND run_key=?""",
+            (project, run_key),
+        ).fetchone()
+    return _orchestration_row(dict(row)) if row is not None else None
+
+
+def get_orchestration_runs(db_path: Path, project: str, limit: int) -> list[dict[str, object]]:
+    if not db_path.exists():
+        return []
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT run_key AS run_id, task_hash, task_class, reasoning_effort,
+                      baseline_tier, adaptive_tier, effective_tier, safety_floor,
+                      learned_preferred_tier, learned_confidence, disposition,
+                      provider_availability_json, effective_executable, preflight_path,
+                      preflight_hash, external_call_occurred, local_run_key,
+                      deterministic_result_json, completion_status, completion_ref,
+                      policy_versions_json, provenance_json,
+                      orchestration_runs.created_at AS created_at
+               FROM orchestration_runs JOIN projects USING(project_id)
+               WHERE projects.name=? ORDER BY orchestration_run_id DESC LIMIT ?""",
+            (project, limit),
+        ).fetchall()
+    return [_orchestration_row(dict(row)) for row in rows]
+
+
+def _orchestration_row(row: dict[str, object]) -> dict[str, object]:
+    for key in (
+        "provider_availability_json", "deterministic_result_json", "policy_versions_json",
+        "provenance_json",
+    ):
+        value = row.pop(key, None)
+        row[key.removesuffix("_json")] = json.loads(str(value)) if value is not None else None
+    row["effective_executable"] = bool(row["effective_executable"])
+    row["external_call_occurred"] = bool(row["external_call_occurred"])
+    return row
 
 
 def record_routing_decision(db_path: Path, project: str, record: dict[str, object]) -> None:

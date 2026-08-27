@@ -32,6 +32,8 @@ from cxo.database import (
     get_benchmark_case,
     get_benchmark_run,
     get_local_runs,
+    get_orchestration_run,
+    get_orchestration_runs,
     get_procedures,
     get_stage_baseline,
     get_stage_baselines,
@@ -46,6 +48,7 @@ from cxo.database import (
     record_routing_decision,
     routing_evidence,
     routing_stats,
+    update_orchestration_run,
 )
 from cxo.desktop_telemetry import (
     DesktopThread,
@@ -72,6 +75,7 @@ from cxo.learning import (
 from cxo.local_execution import refusal, run_local, selected_ollama
 from cxo.models import RunTelemetry, StageBaseline, StageStatus
 from cxo.ollama_adapter import OllamaAdapter, OllamaError
+from cxo.orchestration import compact_local_result, plan_run
 from cxo.preflight import (
     DEFAULT_CONTEXT_BUDGET_CHARS,
     rank_procedures,
@@ -929,6 +933,175 @@ def _read_route_prompt(prompt_file: Path) -> str:
     if not prompt.strip():
         raise typer.BadParameter(f"Prompt file is empty: {prompt_file}")
     return prompt
+
+
+def _render_run_text(payload: dict[str, object]) -> None:
+    """Render the user-facing P10 result without exposing database internals."""
+    learned = payload["learned_preference"]
+    assert isinstance(learned, dict)
+    console.print("CXO Run (safe planning; no Codex or cloud call)")
+    console.print(f"Run ID: {payload['run_id']}")
+    console.print(f"Task class: {payload['task_class']}")
+    console.print(f"Baseline tier: {payload['baseline_tier']}")
+    console.print(f"Adaptive tier: {payload['adaptive_tier']}")
+    console.print(f"Effective route: {payload['effective_tier']}")
+    console.print(f"Safety floor: {payload['safety_floor']}")
+    console.print(f"Disposition: {payload['disposition']}")
+    console.print(
+        "Learned Codex evidence (advisory only): "
+        f"{learned['preferred_tier'] or 'none'} / {learned['confidence']} "
+        f"({learned['matched_cases']} matched cases)"
+    )
+    console.print(
+        f"Effective provider executable: {'yes' if payload['effective_executable'] else 'no'}"
+    )
+    console.print(f"PF2 required: {'yes' if payload['preflight_required'] else 'no'}")
+    if payload["preflight_path"]:
+        console.print(f"PF2: {payload['preflight_path']}")
+    if payload["deterministic_procedure"]:
+        console.print(f"Known deterministic procedure: {payload['deterministic_procedure']}")
+    local = payload.get("local_execution")
+    if isinstance(local, dict):
+        console.print(
+            f"Local execution: {local.get('result_status')} "
+            f"({local.get('provider') or 'unknown'}/{local.get('model') or 'unknown'})"
+        )
+    console.print(f"Executed anything: {'yes' if payload['executed'] else 'no'}")
+    console.print(
+        f"External call occurred: {'yes' if payload['external_call_occurred'] else 'no'}"
+    )
+    console.print(f"Next action: {payload['next_action']}")
+
+
+@app.command("run")
+def run_task(
+    arguments: list[str] = typer.Argument(
+        ..., help="Task file, or `show RUN_ID`, `history`, or `complete RUN_ID`"
+    ),
+    path: Path = typer.Option(Path("."), "--project", help="Project directory"),
+    json_output: bool = typer.Option(False, "--json", help="Return machine-readable JSON"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Plan only; write nothing"),
+    execute_local: bool = typer.Option(
+        False, "--execute-local", help="Explicitly opt into the existing safe local Ollama path"
+    ),
+    limit: int = typer.Option(20, "--limit", min=1, max=1000, help="History row limit"),
+    status: str | None = typer.Option(None, "--status", help="Explicit verified completion status"),
+    outcome_ref: str | None = typer.Option(
+        None, "--outcome-ref", help="Existing verified stage/local outcome reference"
+    ),
+) -> None:
+    """Prepare a task safely; model execution is never automatic."""
+    root = _resolve_root(path)
+    action = arguments[0]
+    if action == "show":
+        if len(arguments) != 2:
+            raise typer.BadParameter("Usage: cxo run show RUN_ID")
+        _run_show(root, arguments[1], json_output)
+        return
+    if action == "history":
+        if len(arguments) != 1:
+            raise typer.BadParameter("Usage: cxo run history")
+        _run_history(root, limit, json_output)
+        return
+    if action == "complete":
+        if len(arguments) != 2:
+            raise typer.BadParameter("Usage: cxo run complete RUN_ID --status STATUS --outcome-ref REF")
+        _run_complete(root, arguments[1], status, outcome_ref)
+        return
+    if len(arguments) != 1:
+        raise typer.BadParameter("cxo run accepts exactly one task file")
+    prompt_file = Path(action)
+    prompt = _read_route_prompt(prompt_file)
+    try:
+        payload = plan_run(root, prompt_file, prompt, dry_run=dry_run)
+    except (GitError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if execute_local:
+        if dry_run:
+            payload["next_action"] = "Dry-run never executes local work; rerun without --dry-run."
+        elif payload["disposition"] != "LOCAL_AVAILABLE":
+            payload["next_action"] = (
+                "Local execution was not attempted because this task is not an eligible available "
+                "cheap-local route."
+            )
+        else:
+            # This is the existing P5B path, including loopback validation, refusal rules,
+            # telemetry separation, and its no-cloud-fallback behavior.
+            local_result = _local_run_payload(root, prompt)
+            compact = compact_local_result(local_result)
+            payload["local_execution"] = compact
+            payload["executed"] = bool(local_result.get("ollama_called"))
+            payload["disposition"] = "LOCAL_EXECUTED"
+            payload["next_action"] = str(
+                local_result.get("escalation_advice")
+                or "Review the local result manually; CXO will not escalate automatically."
+            )
+            if payload["persisted"] and isinstance(compact.get("run_id"), str):
+                update_orchestration_run(
+                    ProjectPaths(root).db_path,
+                    root.name,
+                    str(payload["run_id"]),
+                    {"disposition": "LOCAL_EXECUTED", "local_run_key": compact["run_id"]},
+                )
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    _render_run_text(payload)
+
+
+def _run_show(root: Path, run_id: str, json_output: bool) -> None:
+    """Show one project-scoped compact orchestration record."""
+    record = get_orchestration_run(ProjectPaths(root).db_path, root.name, run_id)
+    if record is None:
+        raise typer.BadParameter(f"No orchestration run found for this project: {run_id}")
+    payload = {"project": root.name, "run": record, "external_call_occurred": False}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(f"CXO Run: {record['run_id']}")
+    console.print(f"Task hash: {record['task_hash']}")
+    console.print(f"Task class: {record['task_class']}")
+    console.print(f"Route: {record['effective_tier']} (floor: {record['safety_floor']})")
+    console.print(f"Disposition: {record['disposition']}")
+    console.print(f"Completion: {record['completion_status']}")
+    console.print(f"PF2: {record['preflight_path'] or 'none'}")
+
+
+def _run_history(root: Path, limit: int, json_output: bool) -> None:
+    """List project-scoped compact orchestration attempts."""
+    records = get_orchestration_runs(ProjectPaths(root).db_path, root.name, limit)
+    payload = {"project": root.name, "runs": records, "external_call_occurred": False}
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print("CXO Run history (metadata only)")
+    for record in records:
+        console.print(
+            f"{record['created_at']} {record['run_id']} {record['task_class']} "
+            f"{record['disposition']} completion={record['completion_status']}"
+        )
+
+
+def _run_complete(
+    root: Path, run_id: str, status: str | None, outcome_ref: str | None
+) -> None:
+    """Link a run to explicit existing evidence; it never invents or counts an outcome."""
+    if status is None or outcome_ref is None:
+        raise typer.BadParameter("--status and --outcome-ref are required for cxo run complete")
+    normalized = status.upper()
+    if normalized not in {"PASS", "FAIL", "PARTIAL", "UNKNOWN"}:
+        raise typer.BadParameter("--status must be PASS, FAIL, PARTIAL, or UNKNOWN")
+    if not outcome_ref.startswith(("stage:", "local:")):
+        raise typer.BadParameter("--outcome-ref must reference existing stage: or local: evidence")
+    changed = update_orchestration_run(
+        ProjectPaths(root).db_path,
+        root.name,
+        run_id,
+        {"completion_status": normalized, "completion_ref": outcome_ref},
+    )
+    if not changed:
+        raise typer.BadParameter(f"No orchestration run found for this project: {run_id}")
+    console.print("Linked run to explicit underlying evidence. Capture/local outcomes remain authoritative.")
 
 
 def _render_route_text(payload: dict[str, object]) -> None:

@@ -14,7 +14,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 
 ## Current status
 
-**P7A controlled Codex tier benchmarks.** The repository currently provides:
+**P10 safe end-to-end run orchestration.** The repository currently provides:
 
 - local `.cxo/` project initialization
 - SQLite schema for projects, stages, runs, usage, decisions, failures, files, and procedures
@@ -31,6 +31,7 @@ ChatGPT → CXO preflight → Codex → CXO handoff → ChatGPT → repeat
 - Git checkpoint and changed-file capture
 - `.cxo/handoffs/latest.md` for copy/paste back into ChatGPT
 - privacy-first defaults
+- safe `cxo run` planning, PF2/manual-Codex preparation, and compact run history
 
 The next product milestone is `cxo preflight`.
 
@@ -63,6 +64,10 @@ cxo providers
 cxo providers --json
 cxo route next-task.md
 cxo route next-task.md --json
+cxo run next-task.md --dry-run --json
+cxo run next-task.md
+cxo run history
+cxo run show <RUN_ID>
 cxo routing stats
 cxo routing stats --json
 cxo local configure --model qwen3:1.7b
@@ -145,6 +150,35 @@ advisory warnings.
 project-scoped local evidence. `--top-k` remains a maximum number of relevant historical
 stages, not a quota. `--context-budget-chars` (default: 3500) caps historical context only;
 the verbatim user task is excluded from that budget and appears exactly once.
+
+## Safe run orchestration (P10)
+
+`cxo run <prompt-file>` ties together deterministic classification, P6A routing
+evidence, P8 learned preferences, configured-provider availability, and PF2
+preparation. Its normal mode is deliberately safe: it **never** invokes Codex,
+another cloud provider, or a benchmark. For bounded coding work it writes (or
+reuses) a compact PF2 preflight and tells you to paste it into Codex Desktop.
+Even a recognized deterministic procedure is displayed rather than run by
+`cxo run`; CXO never synthesizes shell commands from task prose.
+
+Use `cxo run <prompt-file> --dry-run` to inspect the complete disposition without
+writing a preflight or a run row. It performs no local generation either. `cxo run`
+records only compact project-scoped provenance—hashes, paths, IDs, policy versions,
+and status—not the raw task, PF2 body, model response, transcript, credentials, or
+environment dump. `cxo run history` and `cxo run show <RUN_ID>` inspect those records.
+
+P8 preferences remain advisory: a provisional `codex-terra` preference is shown as
+benchmark evidence but does not rewrite the P6A effective route, lower a safety
+floor, or make Terra executable. Provider configuration alone determines whether a
+route is executable. High-risk, architecture, and refactor work stays manual and
+requires its existing safety confirmation.
+
+For a P5B-eligible `cheap-local` task, `cxo run` reports `LOCAL_AVAILABLE` and does
+not generate by default. `cxo run <prompt-file> --execute-local` is the explicit
+opt-in to the existing loopback-only Ollama path; it has no cloud/Codex fallback and
+keeps its local token telemetry separate from Codex telemetry. Use `cxo run complete`
+only to link a run to an already verified `stage:` or `local:` outcome; capture/local
+evidence remains authoritative for learning.
 
 ## Advisory routing (P6A)
 
