@@ -68,6 +68,11 @@ def test_model_mapping_is_explicit_and_dry_run_never_calls_subprocess(
         "collect_git_state",
         lambda root: GitState(str(root), "main", "a" * 40, False, []),
     )
+    monkeypatch.setattr(
+        benchmark,
+        "codex_command",
+        lambda arguments: ["codex", *arguments],
+    )
     monkeypatch.setattr(benchmark.subprocess, "run", lambda *args, **kwargs: pytest.fail("called"))
     payload = benchmark.run_case(tmp_path, paths, case, "codex-luna", "gpt-5.6-luna", dry_run=True)
     assert payload["external_call_occurred"] is False
